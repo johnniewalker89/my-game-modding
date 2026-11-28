@@ -24,7 +24,7 @@ from trader.translation import Translator
 
 # Категория существующих эксплуатационных сообщений сохраняется после переноса.
 LOGGER = logging.getLogger("trader.app")
-POLL_SECONDS = 10
+POLL_SECONDS = 5
 STATUS_SECONDS = 60
 
 
@@ -93,7 +93,7 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
                 LOGGER.error("Discord не запущен error_type=%s", type(exc).__name__)
 
         async def poll() -> None:
-            """Сверяет аккаунты после готовности Discord с прежней паузой десять секунд."""
+            """Сверяет аккаунты после готовности Discord и ждёт между полными проходами."""
             nonlocal cleanup_at, cleanup_error
             next_cleanup = 0.0
             while True:

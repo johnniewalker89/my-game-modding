@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from trader.config import Settings
 from trader.discord_bot import OriginalView
 from trader.marketplace import DemoMarketplace, MarketError
-from trader.runtime import open_runtime
+from trader.runtime import POLL_SECONDS, open_runtime
 from trader.service import DemoSink, TraderService, stable_id
 from trader.store import Store, Vault
 
@@ -160,7 +160,7 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
 
         async def quick_sleep(delay):
             """Ускоряет только тестовые паузы, сохраняя уступку циклу событий."""
-            if delay == 10:
+            if delay == POLL_SECONDS:
                 delays.append(delay)
             if len(delays) >= 2:
                 polled.set()
