@@ -4,9 +4,10 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 from xml.sax.saxutils import escape
 
 from patch_alerts.events import Event, build_payload, demo_payloads, duration_estimate, parse_feed, plain_text
@@ -200,6 +201,30 @@ class StateTests(unittest.TestCase):
             self.assertEqual(status["source_response"], 304)
             self.assertEqual(status["state"], "ok")
             self.assertEqual(before, (data / "state.json").read_bytes())
+
+    def test_source_retry_after_survives_between_scans_and_resumes_conditionally(self):
+        """RSI задаёт паузу в секундах или HTTP-дате, история очереди сохраняется."""
+        raw = rss("[Resolved] Live Deployment", "Alpha 9.9.1-live.777 was deployed without downtime.")
+        cases = ((429, "120", 120), (503, "Fri, 13 Nov 2026 12:03:00 GMT", 180), (429, "invalid", 300))
+        for code, retry_after, seconds in cases:
+            with self.subTest(code=code, retry_after=retry_after), tempfile.TemporaryDirectory() as folder:
+                data = Path(folder)
+                with patch("patch_alerts.scanner.fetch_feed", return_value=(raw, "fixture-date")):
+                    scan_once(data, NOW, activate=True)
+                state_before = (data / "state.json").read_bytes()
+                error = HTTPError(URL, code, "Unavailable", {"Retry-After": retry_after}, None)
+                record_failure(data, error, now=NOW, mode="delivery")
+                with patch("patch_alerts.scanner.fetch_feed", return_value=(None, "fixture-date")) as fetch:
+                    paused = scan_once(data, NOW + timedelta(seconds=seconds - 1), activate=True)
+                    fetch.assert_not_called()
+                    self.assertEqual(paused["source_http_error"], code)
+                    self.assertEqual(paused["source_retry_at"], NOW.timestamp() + seconds)
+                    self.assertEqual(paused["state"], "degraded")
+                    resumed = scan_once(data, NOW + timedelta(seconds=seconds), activate=True)
+                    fetch.assert_called_once_with("fixture-date")
+                self.assertEqual(resumed["state"], "ok")
+                self.assertNotIn("source_retry_at", resumed)
+                self.assertEqual((data / "state.json").read_bytes(), state_before)
 
 
 class PayloadTests(unittest.TestCase):

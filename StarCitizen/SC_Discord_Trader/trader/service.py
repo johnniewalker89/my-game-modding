@@ -132,13 +132,31 @@ class TraderService:
         LOGGER.info("Аккаунт подключён owner=%s personal_app=%s", owner_id, bool(app_token))
         return username
 
-    def disconnect(self, owner_id: str) -> None:
-        """Удаляет оба сохранённых ключа, оставляя историю владельца."""
+    def _active_connection_revision(self, account: dict[str, Any] | None) -> str | None:
+        """Возвращает отпечаток текущего подключения без выдачи сохранённых ключей."""
+        if (not account or not account.get("secret")
+                or (isinstance(self.market, UexMarketplace) and not account.get("app_token"))):
+            return None
+        return stable_id(account["secret"], account.get("app_token") or "")
+
+    def connected_accounts(self) -> dict[str, str]:
+        """Возвращает Discord ID и отпечатки подключений с сохранёнными ключами."""
+        connections = {}
+        for account in self.store.all("account"):
+            if revision := self._active_connection_revision(account):
+                connections[account["owner_id"]] = revision
+        return connections
+
+    def disconnect(self, owner_id: str, *, expected_revision: str | None = None) -> bool:
+        """Удаляет ключи владельца и сохраняет историю, если выбранное подключение ещё действует."""
         account = self.store.get("account", owner_id)
-        if account:
-            account["secret"] = None
-            account["app_token"] = None
-            self.store.put("account", account)
+        if not account or (expected_revision is not None
+                           and self._active_connection_revision(account) != expected_revision):
+            return False
+        account["secret"] = None
+        account["app_token"] = None
+        self.store.put("account", account)
+        return True
 
     async def deal(self, owner_id: str, deal_id: str) -> dict[str, Any]:
         """Не допускает чужую сделку или отправку через сменившийся аккаунт UEX."""

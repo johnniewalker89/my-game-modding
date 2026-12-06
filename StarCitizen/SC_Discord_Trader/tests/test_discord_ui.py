@@ -3,16 +3,21 @@
 import asyncio
 import unittest
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import discord
 
 from trader.config import Settings
-from trader.discord_bot import DisconnectView, PanelView, TraderBot
+from trader.discord_bot import AdminAccountsView, AdminDisconnectView, DisconnectView, PanelView, TraderBot
 from trader.discord_health import DiscordBackoff
 from trader.discord_ui import EphemeralView, close_private_views, render
 from trader.listing_ui import DraftView, ListingsHome, show_draft
+from trader.marketplace import UexMarketplace
+from trader.service import TraderService
+from trader.store import Store, Vault
 
 
 class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
@@ -425,3 +430,94 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
         await confirmation.confirm.callback(interaction)
         bot.service.disconnect.assert_not_called()
         interaction.followup.send.assert_awaited_once()
+
+    async def test_admin_accounts_rechecks_access_and_does_not_disconnect_a_changed_connection(self):
+        """Настоящие SDK-обработчики отключают один выбранный аккаунт и сохраняют историю."""
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = Store(Path(temp.name) / "accounts.sqlite3")
+        self.addCleanup(store.close)
+        vault = Vault(Path(temp.name) / "master.key")
+        bot = TraderBot(Settings(guild_id=1, channel_id=10, role_id=99), store)
+        self.addAsyncCleanup(bot.close)
+        bot.service = TraderService(store, vault, Mock(spec=UexMarketplace), Mock(), bot)
+        bot.tree.sync = AsyncMock(return_value=[])
+        for owner_id, connected in (("200", True), ("201", True), ("202", False)):
+            store.put("account", {"id": owner_id, "owner_id": owner_id, "username": "fixture",
+                                  "secret": vault.encrypt("private-fixture"),
+                                  "app_token": vault.encrypt("private-token") if connected else None})
+        history = {"id": "history", "owner_id": "200", "status": "delivered"}
+        store.put("message", history)
+        await bot.setup_hook()
+
+        def actor_interaction(*, actor_id=123, admin=True, guild_id=1, source=True, values=()):
+            """Создаёт личное нажатие или команду с заданной ролью и выбранным ID."""
+            interaction = self.interaction(source=source)
+            interaction.user = Mock(spec=discord.Member, id=actor_id, roles=[SimpleNamespace(id=99)])
+            interaction.user.guild_permissions = discord.Permissions(administrator=admin)
+            interaction.guild_id, interaction.channel_id = guild_id, 10
+            interaction.guild = SimpleNamespace(get_member=lambda _: None)
+            interaction.data = {"values": values}
+            return interaction
+
+        command = bot.tree.get_command("аккаунты", guild=discord.Object(id=1))
+        self.assertTrue(command.default_permissions.administrator)
+        for denied in (actor_interaction(admin=False, source=False), actor_interaction(guild_id=2, source=False)):
+            denied.response.send_message = AsyncMock()
+            await command.callback(denied)
+            self.assertIn("только администратору", denied.response.send_message.await_args.args[0])
+
+        entry = actor_interaction(source=False)
+        await bot.show_menu(entry)
+        panel = self.visible[10]
+        self.views.append(panel)
+        self.assertIn(panel.admin_accounts_button, panel.children)
+        opening = actor_interaction()
+        await panel._scheduled_task(panel.admin_accounts_button, opening)
+        listing = self.visible[10]
+        self.views.append(listing)
+        self.assertIsInstance(listing, AdminAccountsView)
+        shown = opening.response.edit_message.await_args.kwargs
+        self.assertEqual(shown["allowed_mentions"].to_dict(), {"parse": []})
+        self.assertIn("<@200>", shown["content"])
+        self.assertIn("<@201>", shown["content"])
+        self.assertNotIn("<@202>", shown["content"])
+        self.assertNotIn("private", shown["content"])
+        self.assertEqual([option.value for option in listing.choose_account.options], ["200", "201"])
+
+        selecting = actor_interaction(values=["200"])
+        await listing._scheduled_task(listing.choose_account, selecting)
+        confirmation = self.visible[10]
+        self.views.append(confirmation)
+        self.assertIsInstance(confirmation, AdminDisconnectView)
+        self.assertIn("<@200>", selecting.response.edit_message.await_args.kwargs["content"])
+        self.assertIsNotNone(store.get("account", "200")["secret"])
+
+        for denied in (actor_interaction(admin=False), actor_interaction(actor_id=124)):
+            denied.response.send_message = AsyncMock()
+            await confirmation._scheduled_task(confirmation.confirm, denied)
+            denied.response.send_message.assert_awaited_once()
+            self.assertIsNotNone(store.get("account", "200")["secret"])
+
+        reconnected = store.get("account", "200")
+        reconnected["secret"] = vault.encrypt("private-new-fixture")
+        store.put("account", reconnected)
+        stale = actor_interaction()
+        await confirmation._scheduled_task(confirmation.confirm, stale)
+        self.assertIn("Подключение уже изменилось", stale.response.edit_message.await_args.kwargs["content"])
+        self.assertEqual(store.get("account", "200"), reconnected)
+
+        listing = self.visible[10]
+        self.views.append(listing)
+        await listing._scheduled_task(listing.choose_account, actor_interaction(values=["200"]))
+        confirmation = self.visible[10]
+        self.views.append(confirmation)
+        with self.assertLogs("trader.discord_bot", level="INFO") as logs:
+            await confirmation._scheduled_task(confirmation.confirm, actor_interaction())
+        self.assertIn("admin=123 owner=200", logs.output[0])
+        self.assertIsNone(store.get("account", "200")["secret"])
+        self.assertIsNone(store.get("account", "200")["app_token"])
+        self.assertIsNotNone(store.get("account", "201")["app_token"])
+        self.assertEqual(store.get("message", "history"), history)
+        self.views.append(self.visible[10])
+        self.assertEqual([option.value for option in self.visible[10].choose_account.options], ["201"])

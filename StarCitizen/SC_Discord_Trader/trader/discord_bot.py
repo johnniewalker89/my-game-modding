@@ -3,6 +3,7 @@
 import asyncio
 import io
 import logging
+import re
 import time
 from datetime import date
 from decimal import Decimal
@@ -29,6 +30,9 @@ UEX_MANAGE = "https://uexcorp.space/marketplace/manage/"
 UEX_ACCOUNT = "https://uexcorp.space/account/"
 UEX_APPS = "https://uexcorp.space/api/apps"
 ACCESS_CACHE_SECONDS = 300
+ADMIN_ACCOUNTS_PAGE_SIZE = 20
+TRADE_TYPES = {"WTB", "WTS", "WTT", "WTR"}
+LISTING_TITLE_PREFIX = re.compile(r"^(?:WTB|WTS|WTT|WTR)(?:\s*[:·]\s*|\s+(?:[-–—]\s+)?)(?=\S)", re.IGNORECASE)
 
 
 def panel_text(send_mode: str) -> str:
@@ -45,10 +49,14 @@ def panel_text(send_mode: str) -> str:
 
 
 def trade_thread_name(deal: dict[str, Any]) -> str:
-    """Именует ветку по действию владельца, товару и собеседнику."""
+    """Именует ветку по действию владельца, товару без префикса UEX и собеседнику."""
     kind = deal.get("trade_type")
-    prefix = f"{kind} · " if kind in {"WTB", "WTS", "WTT", "WTR"} else ""
-    return f"{prefix}UEX · {deal['title']} · {deal['peer']}"[:100]
+    title = deal["title"]
+    prefix = ""
+    if kind in TRADE_TYPES:
+        prefix = f"{kind} · "
+        title = LISTING_TITLE_PREFIX.sub("", title.strip())
+    return f"{prefix}UEX · {title} · {deal['peer']}"[:100]
 
 
 def deal_card_text(deal: dict[str, Any]) -> str:
@@ -171,10 +179,12 @@ class ConnectGuideView(EphemeralView):
 class PanelView(EphemeralView):
     """Общая панель и личное меню участника с отключением UEX."""
 
-    def __init__(self, bot: "TraderBot", owner_id: str | None = None):
-        """Создаёт общую панель либо личное меню owner_id с отключением UEX."""
+    def __init__(self, bot: "TraderBot", owner_id: str | None = None, *, admin: bool = False):
+        """Создаёт общую панель или меню owner_id с кнопкой подключений для администратора."""
         super().__init__(timeout=None)
         self.bot, self.owner_id = bot, owner_id
+        if owner_id is None or not admin:
+            self.remove_item(self.admin_accounts_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Проверяет рабочий канал и владельца личного меню."""
@@ -212,6 +222,11 @@ class PanelView(EphemeralView):
         """Открывает личный мастер объявлений после проверки подключения."""
         await self.bot.show_listings(interaction)
 
+    @discord.ui.button(label="Подключения UEX", custom_id="scdt:admin-accounts", row=2)
+    async def admin_accounts_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Показывает администратору текущие подключения Discord."""
+        await self.bot.show_admin_accounts(interaction)
+
 
 class DisconnectView(EphemeralView):
     """Подтверждает отключение только своего UEX, сохраняя историю переписок."""
@@ -244,6 +259,91 @@ class DisconnectView(EphemeralView):
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Возвращает личное меню без изменения подключения."""
         await self.bot.show_menu(interaction, replace=True)
+
+
+class AdminAccountsScreen(EphemeralView):
+    """Ограничивает личный экран подключений открывшим его администратором."""
+
+    def __init__(self, bot: "TraderBot", actor_id: int):
+        """Запоминает Discord ID администратора, которому принадлежит экран."""
+        super().__init__(timeout=300)
+        self.bot, self.actor_id = bot, actor_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Проверяет владельца окна и права администратора при каждом нажатии."""
+        if interaction.user.id != self.actor_id or not self.bot.is_admin(interaction):
+            await notice(interaction, "Это окно доступно только открывшему его администратору.")
+            return False
+        return await super().interaction_check(interaction)
+
+
+class AdminAccountsView(AdminAccountsScreen):
+    """Показывает подключённые аккаунты и позволяет выбрать один для отключения."""
+
+    def __init__(self, bot: "TraderBot", interaction: discord.Interaction,
+                 accounts: dict[str, str], page: int, last_page: int):
+        """Готовит кнопки и варианты выбора для переданной страницы подключений."""
+        super().__init__(bot, interaction.user.id)
+        self.accounts, self.page = accounts, page
+        if not accounts:
+            self.remove_item(self.choose_account)
+        for owner_id in accounts:
+            member = interaction.guild.get_member(int(owner_id)) if interaction.guild is not None else None
+            self.choose_account.add_option(label=member.display_name[:100] if member else owner_id,
+                                           value=owner_id, description=f"Discord ID {owner_id}")
+        if last_page == 0:
+            self.remove_item(self.previous)
+            self.remove_item(self.next)
+        else:
+            self.previous.disabled = page == 0
+            self.next.disabled = page == last_page
+
+    @discord.ui.select(placeholder="Выбери аккаунт для отключения", row=0)
+    async def choose_account(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
+        """Открывает подтверждение для выбранного на этой странице Discord ID."""
+        target_id = select.values[0]
+        if target_id not in self.accounts:
+            await self.bot.show_admin_accounts(interaction, self.page)
+            return
+        await render(interaction, content=f"**Отключить UEX у <@{target_id}>?**\n"
+                     f"Discord ID: `{target_id}`\n"
+                     "Бот удалит сохранённые ключи. Переписка останется, участник сможет подключиться снова.",
+                     view=AdminDisconnectView(self.bot, self.actor_id, target_id,
+                                              self.accounts[target_id], self.page))
+
+    @discord.ui.button(label="Назад", row=1)
+    async def previous(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Открывает предыдущую страницу текущих подключений."""
+        await self.bot.show_admin_accounts(interaction, self.page - 1)
+
+    @discord.ui.button(label="Далее", row=1)
+    async def next(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Открывает следующую страницу текущих подключений."""
+        await self.bot.show_admin_accounts(interaction, self.page + 1)
+
+
+class AdminDisconnectView(AdminAccountsScreen):
+    """Подтверждает отключение одного выбранного подключения UEX."""
+
+    def __init__(self, bot: "TraderBot", actor_id: int, target_id: str, revision: str, page: int):
+        """Привязывает действие к Discord ID, показанному подключению и странице списка."""
+        super().__init__(bot, actor_id)
+        self.target_id, self.revision, self.page = target_id, revision, page
+
+    @discord.ui.button(label="Отключить", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Отключает выбранное подключение и возвращает актуальный список."""
+        if self.bot.service.disconnect(self.target_id, expected_revision=self.revision):
+            LOGGER.info("Администратор отключил UEX admin=%s owner=%s", self.actor_id, self.target_id)
+            result = f"UEX отключён у <@{self.target_id}>. История сохранена."
+        else:
+            result = "Подключение уже изменилось. Проверь актуальный список."
+        await self.bot.show_admin_accounts(interaction, self.page, result=result)
+
+    @discord.ui.button(label="Отмена")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Возвращает список без изменения ключей."""
+        await self.bot.show_admin_accounts(interaction, self.page)
 
 
 class OriginalView(discord.ui.View):
@@ -665,13 +765,42 @@ class TraderBot(discord.Client):
                 and isinstance(interaction.user, discord.Member)
                 and any(role.id == self.settings.role_id for role in interaction.user.roles))
 
+    def is_admin(self, interaction: discord.Interaction) -> bool:
+        """Проверяет Discord Administrator на сервере, к которому привязан бот."""
+        return (isinstance(interaction.user, discord.Member)
+                and interaction.guild_id == self.settings.guild_id
+                and interaction.user.guild_permissions.administrator)
+
     async def show_menu(self, interaction: discord.Interaction, *, replace: bool = False) -> None:
         """Открывает личную панель по /меню или заменяет ею текущее личное окно."""
         if not self.interaction_allowed(interaction):
             await notice(interaction, "Нужна разрешённая роль на нашем сервере.")
             return
         await render(interaction, content=panel_text(self.settings.send_mode),
-                     view=PanelView(self, str(interaction.user.id)), replace=replace)
+                     view=PanelView(self, str(interaction.user.id), admin=self.is_admin(interaction)), replace=replace)
+
+    async def show_admin_accounts(self, interaction: discord.Interaction, page: int = 0, *,
+                                  result: str = "") -> None:
+        """Показывает администратору страницу подключений и при необходимости итог действия."""
+        if not self.is_admin(interaction):
+            await notice(interaction, "Подключения доступны только администратору сервера.")
+            return
+        accounts = self.service.connected_accounts()
+        owner_ids = sorted((owner_id for owner_id in accounts if owner_id.isascii() and owner_id.isdecimal()),
+                           key=int)
+        total = len(owner_ids)
+        last_page = max(0, (total - 1) // ADMIN_ACCOUNTS_PAGE_SIZE)
+        page = min(last_page, max(0, page))
+        start = page * ADMIN_ACCOUNTS_PAGE_SIZE
+        visible = {owner_id: accounts[owner_id] for owner_id in owner_ids[start:start + ADMIN_ACCOUNTS_PAGE_SIZE]}
+        lines = [f"**Подключённые аккаунты UEX** · {total}"]
+        lines.extend(f"<@{owner_id}> · `{owner_id}`" for owner_id in visible)
+        if last_page:
+            lines.append(f"Страница {page + 1} из {last_page + 1}")
+        if result:
+            lines.insert(0, result + "\n")
+        await render(interaction, content="\n".join(lines),
+                     view=AdminAccountsView(self, interaction, visible, page, last_page))
 
     async def begin_disconnect(self, interaction: discord.Interaction) -> None:
         """Открывает личное подтверждение отключения UEX нажавшего участника."""
@@ -773,6 +902,12 @@ class TraderBot(discord.Client):
         async def disconnect_command(interaction: discord.Interaction) -> None:
             """Открывает то же подтверждение, что кнопка в личном меню."""
             await self.begin_disconnect(interaction)
+
+        @self.tree.command(name="аккаунты", description="Управлять подключениями UEX на сервере", guild=guild)
+        @app_commands.default_permissions(administrator=True)
+        async def accounts_command(interaction: discord.Interaction) -> None:
+            """Открывает личный список подключений для администратора сервера."""
+            await self.show_admin_accounts(interaction)
 
         @self.tree.command(name="панель", description="Разместить панель в настроенном канале", guild=guild)
         @app_commands.default_permissions(administrator=True)

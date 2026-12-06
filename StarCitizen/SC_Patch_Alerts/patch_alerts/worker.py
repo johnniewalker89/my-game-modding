@@ -193,7 +193,7 @@ class NewsWorker:
             LOGGER.info("Новостной модуль остановлен штатно")
 
     def cycle(self) -> dict:
-        """Обновляет источник и доставку независимо, сохраняя отдельный технический статус."""
+        """Обновляет источник и доставку независимо, в том числе во время паузы RSS."""
         error = None
         try:
             scan_once(self.settings.data_dir, activate=True)
@@ -209,6 +209,7 @@ class NewsWorker:
             delivery = {"state": "attention", "error": error}
             LOGGER.error("Новостная очередь недоступна error_type=%s", error)
         source = read_json(self.settings.data_dir / "status.json", {})
+        error = error or source.get("error")
         status = {"state": "degraded" if error or delivery["state"] != "ok" else "ok",
                   "enabled": True, "updated_at": time.time(), "source": source,
                   "delivery": delivery, "error": error}

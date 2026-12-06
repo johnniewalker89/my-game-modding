@@ -5,7 +5,8 @@ import hashlib
 import logging
 import os
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -119,9 +120,17 @@ def fetch_feed(last_modified: str = "") -> tuple[bytes | None, str]:
 
 
 def scan_once(data_dir: Path, now: datetime | None = None, *, activate: bool = False) -> dict:
-    """Обновляет data_dir без отправок; activate включает очередь с тихим первым чтением."""
+    """Обновляет data_dir без отправок, соблюдая паузу RSI; activate включает очередь."""
+    now = now or datetime.now(timezone.utc)
     with state_lock(data_dir):
-        return _scan_locked(data_dir, now or datetime.now(timezone.utc), activate)
+        try:
+            previous = read_json(data_dir / "status.json", {})
+        except (OSError, ValueError):
+            previous = {}
+        retry_at = previous.get("source_retry_at")
+        if isinstance(retry_at, (int, float)) and retry_at > now.timestamp():
+            return previous
+        return _scan_locked(data_dir, now, activate)
 
 
 def _scan_locked(data_dir: Path, now: datetime, activate: bool) -> dict:
@@ -151,13 +160,38 @@ def _scan_locked(data_dir: Path, now: datetime, activate: bool) -> dict:
     return status
 
 
-def record_failure(data_dir: Path, exc: Exception, *, mode: str = "preview_no_sending") -> None:
-    """Сохраняет безопасную причину отказа exc, не сбрасывая уже просмотренную историю."""
+def _source_retry_at(exc: HTTPError, now: datetime) -> float | None:
+    """Преобразует Retry-After от RSI в Unix-время, с пятиминутным запасом при 429 без заголовка."""
+    if exc.code not in {429, 503}:
+        return None
+    value = (exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
+    try:
+        if value.isascii() and value.isdecimal():
+            retry_at = now + timedelta(seconds=int(value))
+        else:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return now.timestamp() + 300 if exc.code == 429 else None
+    return max(now.timestamp() + 1, retry_at.timestamp())
+
+
+def record_failure(data_dir: Path, exc: Exception, *, mode: str = "preview_no_sending",
+                   now: datetime | None = None) -> None:
+    """Сохраняет причину сбоя и паузу источника, сохраняя просмотренную историю."""
+    now = now or datetime.now(timezone.utc)
     try:
         status = read_json(data_dir / "status.json", {})
     except (OSError, ValueError):
         status = {}
-    status.update(state="degraded", mode=mode, checked_at=datetime.now(timezone.utc).isoformat(),
-                  error=type(exc).__name__)
+    status.pop("source_retry_at", None)
+    status.pop("source_http_error", None)
+    status.update(state="degraded", mode=mode, checked_at=now.isoformat(), error=type(exc).__name__)
+    if isinstance(exc, HTTPError):
+        status["source_http_error"] = exc.code
+        if (retry_at := _source_retry_at(exc, now)) is not None:
+            status["source_retry_at"] = retry_at
     write_json(data_dir / "status.json", status)
-    LOGGER.warning("Источник не проверен error_type=%s mode=%s", type(exc).__name__, mode)
+    LOGGER.warning("Источник не проверен error_type=%s mode=%s http=%s retry_at=%s", type(exc).__name__, mode,
+                   status.get("source_http_error"), status.get("source_retry_at"))

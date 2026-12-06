@@ -1061,6 +1061,18 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                              f"{expected} · UEX · Janalite · Seller")
         self.assertIsNone(owner_trade_type(True, None))
 
+    async def test_thread_name_strips_only_the_listing_trade_prefix(self):
+        """Ветка показывает действие владельца один раз и сохраняет название товара."""
+        for kind, title, expected in (
+            ("WTS", "WTS Quell Suppressor2", "WTS · UEX · Quell Suppressor2 · coldshade"),
+            ("WTB", "wts · Quell Suppressor2", "WTB · UEX · Quell Suppressor2 · coldshade"),
+            ("WTT", "Janalite WTS", "WTT · UEX · Janalite WTS · coldshade"),
+            ("WTR", "WTS-2000", "WTR · UEX · WTS-2000 · coldshade"),
+            (None, "WTS Quell Suppressor2", "UEX · WTS Quell Suppressor2 · coldshade"),
+        ):
+            with self.subTest(kind=kind, title=title):
+                self.assertEqual(trade_thread_name({"trade_type": kind, "title": title, "peer": "coldshade"}), expected)
+
     async def test_deleted_private_thread_is_recreated_but_forbidden_is_not(self):
         for failure_type in (discord.NotFound, discord.Forbidden):
             bot = self.make_bot()
@@ -1340,7 +1352,8 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         await bot.setup_hook()
         import discord
         self.assertEqual({c.name for c in bot.tree.get_commands(guild=discord.Object(id=123))},
-                         {"подключить", "сделки", "отключить", "панель", "меню", "объявления", "поиск", "статус", "подписка"})
+                         {"подключить", "сделки", "отключить", "аккаунты", "панель", "меню",
+                          "объявления", "поиск", "статус", "подписка"})
         self.assertTrue(any(item.custom_id == "scdt:archive:persistent-deal"
                             for view in bot.persistent_views for item in view.children))
 
