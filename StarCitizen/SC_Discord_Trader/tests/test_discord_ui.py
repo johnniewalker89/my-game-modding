@@ -471,13 +471,14 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
         await bot.show_menu(entry)
         panel = self.visible[10]
         self.views.append(panel)
-        self.assertIn(panel.admin_accounts_button, panel.children)
-        opening = actor_interaction()
-        await panel._scheduled_task(panel.admin_accounts_button, opening)
+        self.assertEqual(len(panel.children), 5)
+        opening = actor_interaction(source=False)
+        await command.callback(opening)
         listing = self.visible[10]
         self.views.append(listing)
         self.assertIsInstance(listing, AdminAccountsView)
-        shown = opening.response.edit_message.await_args.kwargs
+        shown = opening.response.send_message.await_args.kwargs
+        self.assertTrue(shown["ephemeral"])
         self.assertEqual(shown["allowed_mentions"].to_dict(), {"parse": []})
         self.assertIn("<@200>", shown["content"])
         self.assertIn("<@201>", shown["content"])

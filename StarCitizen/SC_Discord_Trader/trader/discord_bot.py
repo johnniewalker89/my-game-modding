@@ -179,12 +179,10 @@ class ConnectGuideView(EphemeralView):
 class PanelView(EphemeralView):
     """Общая панель и личное меню участника с отключением UEX."""
 
-    def __init__(self, bot: "TraderBot", owner_id: str | None = None, *, admin: bool = False):
-        """Создаёт общую панель или меню owner_id с кнопкой подключений для администратора."""
+    def __init__(self, bot: "TraderBot", owner_id: str | None = None):
+        """Создаёт общую панель либо личное меню owner_id с отключением UEX."""
         super().__init__(timeout=None)
         self.bot, self.owner_id = bot, owner_id
-        if owner_id is None or not admin:
-            self.remove_item(self.admin_accounts_button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Проверяет рабочий канал и владельца личного меню."""
@@ -221,11 +219,6 @@ class PanelView(EphemeralView):
     async def listings_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Открывает личный мастер объявлений после проверки подключения."""
         await self.bot.show_listings(interaction)
-
-    @discord.ui.button(label="Подключения UEX", custom_id="scdt:admin-accounts", row=2)
-    async def admin_accounts_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        """Показывает администратору текущие подключения Discord."""
-        await self.bot.show_admin_accounts(interaction)
 
 
 class DisconnectView(EphemeralView):
@@ -777,7 +770,7 @@ class TraderBot(discord.Client):
             await notice(interaction, "Нужна разрешённая роль на нашем сервере.")
             return
         await render(interaction, content=panel_text(self.settings.send_mode),
-                     view=PanelView(self, str(interaction.user.id), admin=self.is_admin(interaction)), replace=replace)
+                     view=PanelView(self, str(interaction.user.id)), replace=replace)
 
     async def show_admin_accounts(self, interaction: discord.Interaction, page: int = 0, *,
                                   result: str = "") -> None:
