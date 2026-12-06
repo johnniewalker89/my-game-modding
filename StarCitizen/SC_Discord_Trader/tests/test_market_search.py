@@ -462,6 +462,11 @@ class SearchWindowTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(modal, FindModal)
             self.assertFalse(modal.query.default)
             self.assertFalse(modal.quality.default)
+            store.put.assert_called_once()
+            kind, record = store.put.call_args.args
+            self.assertEqual(kind, "account_activity")
+            self.assertEqual(record["owner_id"], "42")
+            self.assertIsInstance(record["last_at"], float)
             button = next(child for child in self.visible["view"].children if getattr(child, "label", None) == "В меню")
             await self.dispatch(button)
             self.assertIsInstance(self.visible["view"], PanelView)

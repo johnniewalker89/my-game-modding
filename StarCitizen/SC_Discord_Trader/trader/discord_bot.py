@@ -4,10 +4,11 @@ import asyncio
 import io
 import logging
 import re
+import sqlite3
 import time
 from datetime import date
 from decimal import Decimal
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
@@ -31,6 +32,9 @@ UEX_ACCOUNT = "https://uexcorp.space/account/"
 UEX_APPS = "https://uexcorp.space/api/apps"
 ACCESS_CACHE_SECONDS = 300
 ADMIN_ACCOUNTS_PAGE_SIZE = 20
+ADMIN_ACTIVITY_PAGE_SIZE = 12
+ADMIN_ACTIVITY_PERIODS = {30: "Месяц", 180: "Полгода", 365: "Год"}
+AdminAccountScreen = Literal["accounts", "disconnect", "activity"]
 TRADE_TYPES = {"WTB", "WTS", "WTT", "WTR"}
 LISTING_TITLE_PREFIX = re.compile(r"^(?:WTB|WTS|WTT|WTR)(?:\s*[:·]\s*|\s+(?:[-–—]\s+)?)(?=\S)", re.IGNORECASE)
 
@@ -271,19 +275,31 @@ class AdminAccountsScreen(EphemeralView):
 
 
 class AdminAccountsView(AdminAccountsScreen):
-    """Показывает подключённые аккаунты и позволяет выбрать один для отключения."""
+    """Даёт администратору список подключений, отключение и отчёт активности."""
 
     def __init__(self, bot: "TraderBot", interaction: discord.Interaction,
-                 accounts: dict[str, str], page: int, last_page: int):
-        """Готовит кнопки и варианты выбора для переданной страницы подключений."""
+                 accounts: dict[str, str], labels: dict[str, str], page: int, last_page: int,
+                 screen: AdminAccountScreen, activity_days: int):
+        """Готовит кнопки экрана screen и варианты периода для отчёта."""
         super().__init__(bot, interaction.user.id)
         self.accounts, self.page = accounts, page
-        if not accounts:
+        self.screen, self.activity_days = screen, activity_days
+        if screen != "accounts" or not accounts:
+            self.remove_item(self.open_disconnect)
+            self.remove_item(self.open_activity)
+        if screen == "accounts":
+            self.remove_item(self.back_to_accounts)
+        if screen != "disconnect" or not accounts:
             self.remove_item(self.choose_account)
-        for owner_id in accounts:
-            member = interaction.guild.get_member(int(owner_id)) if interaction.guild is not None else None
-            self.choose_account.add_option(label=member.display_name[:100] if member else owner_id,
-                                           value=owner_id, description=f"Discord ID {owner_id}")
+        else:
+            for owner_id in accounts:
+                self.choose_account.add_option(label=labels[owner_id][:100], value=owner_id,
+                                               description=f"Discord ID {owner_id}")
+        if screen != "activity":
+            self.remove_item(self.choose_period)
+        else:
+            for days, label in ADMIN_ACTIVITY_PERIODS.items():
+                self.choose_period.add_option(label=label, value=str(days), default=days == activity_days)
         if last_page == 0:
             self.remove_item(self.previous)
             self.remove_item(self.next)
@@ -296,7 +312,7 @@ class AdminAccountsView(AdminAccountsScreen):
         """Открывает подтверждение для выбранного на этой странице Discord ID."""
         target_id = select.values[0]
         if target_id not in self.accounts:
-            await self.bot.show_admin_accounts(interaction, self.page)
+            await self.bot.show_admin_accounts(interaction, self.page, screen="disconnect")
             return
         await render(interaction, content=f"**Отключить UEX у <@{target_id}>?**\n"
                      f"Discord ID: `{target_id}`\n"
@@ -304,15 +320,40 @@ class AdminAccountsView(AdminAccountsScreen):
                      view=AdminDisconnectView(self.bot, self.actor_id, target_id,
                                               self.accounts[target_id], self.page))
 
-    @discord.ui.button(label="Назад", row=1)
+    @discord.ui.button(label="Назад", row=2)
     async def previous(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        """Открывает предыдущую страницу текущих подключений."""
-        await self.bot.show_admin_accounts(interaction, self.page - 1)
+        """Открывает предыдущую страницу текущего экрана."""
+        await self.bot.show_admin_accounts(
+            interaction, self.page - 1, screen=self.screen, activity_days=self.activity_days)
 
-    @discord.ui.button(label="Далее", row=1)
+    @discord.ui.button(label="Далее", row=2)
     async def next(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        """Открывает следующую страницу текущих подключений."""
-        await self.bot.show_admin_accounts(interaction, self.page + 1)
+        """Открывает следующую страницу текущего экрана."""
+        await self.bot.show_admin_accounts(
+            interaction, self.page + 1, screen=self.screen, activity_days=self.activity_days)
+
+    @discord.ui.button(label="Отключить", row=3)
+    async def open_disconnect(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Показывает выбор аккаунта без изменения подключения."""
+        await self.bot.show_admin_accounts(interaction, self.page, screen="disconnect")
+
+    @discord.ui.button(label="Активность", row=3)
+    async def open_activity(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Открывает отчёт по текущим подключениям за последние 30 суток."""
+        await self.bot.show_admin_accounts(interaction, screen="activity")
+
+    @discord.ui.select(placeholder="Период активности", row=1)
+    async def choose_period(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
+        """Обновляет отчёт по выбранному периоду."""
+        selected = select.values[0]
+        days = next((days for days in ADMIN_ACTIVITY_PERIODS if str(days) == selected), None)
+        if days is not None:
+            await self.bot.show_admin_accounts(interaction, screen="activity", activity_days=days)
+
+    @discord.ui.button(label="К подключениям", row=3)
+    async def back_to_accounts(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Возвращает список для выбора подключения."""
+        await self.bot.show_admin_accounts(interaction)
 
 
 class AdminDisconnectView(AdminAccountsScreen):
@@ -331,12 +372,12 @@ class AdminDisconnectView(AdminAccountsScreen):
             result = f"UEX отключён у <@{self.target_id}>. История сохранена."
         else:
             result = "Подключение уже изменилось. Проверь актуальный список."
-        await self.bot.show_admin_accounts(interaction, self.page, result=result)
+        await self.bot.show_admin_accounts(interaction, self.page, screen="disconnect", result=result)
 
     @discord.ui.button(label="Отмена")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Возвращает список без изменения ключей."""
-        await self.bot.show_admin_accounts(interaction, self.page)
+        await self.bot.show_admin_accounts(interaction, self.page, screen="disconnect")
 
 
 class OriginalView(discord.ui.View):
@@ -772,9 +813,45 @@ class TraderBot(discord.Client):
         await render(interaction, content=panel_text(self.settings.send_mode),
                      view=PanelView(self, str(interaction.user.id)), replace=replace)
 
+    async def _admin_account_label(self, guild: discord.Guild | None, owner_id: str) -> str:
+        """Получает ник участника owner_id с сервера, если его нет в кеше Discord."""
+        user_id = int(owner_id)
+        if guild is not None:
+            member = guild.get_member(user_id)
+            if member is not None:
+                return member.display_name
+            try:
+                async with asyncio.timeout(8):
+                    member = await self._member(guild, owner_id)
+                return member.display_name
+            except (discord.HTTPException, DiscordBackoff, aiohttp.ClientError, OSError):
+                pass
+        user = self.get_user(user_id)
+        return user.display_name if user is not None else "Ник недоступен"
+
+    def _account_activity_lines(self, owner_ids: dict[str, str], days: int) -> list[str]:
+        """Собирает строки отчёта за days суток для видимых подключений owner_ids."""
+        now = time.time()
+        since = now - days * 86400
+        lines = [f"**Активность за последние {days} дней**"]
+        if not owner_ids:
+            lines.append("Сейчас подключённых аккаунтов нет.")
+        for owner_id in owner_ids:
+            activity = self.service.account_activity(owner_id, since, now)
+            last_at = activity.last_at
+            latest = f"<t:{int(last_at)}:R>" if last_at is not None else "нет данных"
+            state = "есть действия" if last_at is not None and last_at >= since else "за период нет записей"
+            lines.append(f"<@{owner_id}> · {state} · ответы {activity.replies} · публикации {activity.publications}"
+                         f" · последнее {latest}")
+        lines.append("Ответы учитываются по попыткам отправки из Discord. Публикации — объявления, созданные ботом. "
+                     "Просмотры сделок, "
+                     "поиск и открытие объявлений учитываются с обновления. Фоновые опросы не учитываются.")
+        return lines
+
     async def show_admin_accounts(self, interaction: discord.Interaction, page: int = 0, *,
+                                  screen: AdminAccountScreen = "accounts", activity_days: int = 30,
                                   result: str = "") -> None:
-        """Показывает администратору страницу подключений и при необходимости итог действия."""
+        """Показывает администратору выбранный экран screen и страницу подключений."""
         if not self.is_admin(interaction):
             await notice(interaction, "Подключения доступны только администратору сервера.")
             return
@@ -782,18 +859,36 @@ class TraderBot(discord.Client):
         owner_ids = sorted((owner_id for owner_id in accounts if owner_id.isascii() and owner_id.isdecimal()),
                            key=int)
         total = len(owner_ids)
-        last_page = max(0, (total - 1) // ADMIN_ACCOUNTS_PAGE_SIZE)
+        page_size = ADMIN_ACTIVITY_PAGE_SIZE if screen == "activity" else ADMIN_ACCOUNTS_PAGE_SIZE
+        last_page = max(0, (total - 1) // page_size)
         page = min(last_page, max(0, page))
-        start = page * ADMIN_ACCOUNTS_PAGE_SIZE
-        visible = {owner_id: accounts[owner_id] for owner_id in owner_ids[start:start + ADMIN_ACCOUNTS_PAGE_SIZE]}
-        lines = [f"**Подключённые аккаунты UEX** · {total}"]
-        lines.extend(f"<@{owner_id}> · `{owner_id}`" for owner_id in visible)
+        start = page * page_size
+        visible = {owner_id: accounts[owner_id] for owner_id in owner_ids[start:start + page_size]}
+        labels = {}
+        if visible and screen == "disconnect":
+            await interaction.response.defer(ephemeral=True)
+            names = await asyncio.gather(
+                *(self._admin_account_label(interaction.guild, owner_id) for owner_id in visible))
+            labels = dict(zip(visible, names, strict=True))
+        if screen == "activity":
+            lines = self._account_activity_lines(visible, activity_days)
+        else:
+            lines = [f"**Подключённые аккаунты UEX** · {total}"]
+            lines.extend(f"<@{owner_id}> · `{owner_id}`" for owner_id in visible)
         if last_page:
             lines.append(f"Страница {page + 1} из {last_page + 1}")
         if result:
             lines.insert(0, result + "\n")
         await render(interaction, content="\n".join(lines),
-                     view=AdminAccountsView(self, interaction, visible, page, last_page))
+                     view=AdminAccountsView(self, interaction, visible, labels, page, last_page,
+                                            screen, activity_days))
+
+    def _remember_account_use(self, owner_id: str) -> None:
+        """Сохраняет отметку использования без прерывания пользовательского действия при сбое SQLite."""
+        try:
+            self.store.put("account_activity", {"id": owner_id, "owner_id": owner_id, "last_at": time.time()})
+        except sqlite3.Error as exc:
+            LOGGER.warning("Активность не сохранена owner=%s error_type=%s", owner_id, type(exc).__name__)
 
     async def begin_disconnect(self, interaction: discord.Interaction) -> None:
         """Открывает личное подтверждение отключения UEX нажавшего участника."""
@@ -817,6 +912,7 @@ class TraderBot(discord.Client):
         owner = str(interaction.user.id)
         try:
             account = await self.service.account(owner)
+            self._remember_account_use(owner)
             mode = "Публикация на UEX — после твоего подтверждения." if self.settings.listing_mode == "production" else "Сейчас тест: реальные объявления не создаются и не удаляются."
             await render(interaction, content=f"**Твои объявления · {discord.utils.escape_markdown(account['username'])}**\n"
                          "**Создать объявление** — введи название и выбери товар.\n"
@@ -837,6 +933,7 @@ class TraderBot(discord.Client):
             await notice(interaction, "Сначала подключи свой аккаунт через «Подключить UEX» в /меню.")
             return
         await interaction.response.send_modal(FindModal(self, owner))
+        self._remember_account_use(owner)
 
     async def show_deals(self, interaction: discord.Interaction) -> None:
         """Возвращает личный список по текущему подключённому аккаунту."""
@@ -853,6 +950,7 @@ class TraderBot(discord.Client):
         except (PermissionError, DiscordBackoff) as exc:
             await notice(interaction, str(exc))
             return
+        self._remember_account_use(owner)
         if not deals:
             text = ("Сделки ещё загружаются. Проверка идёт автоматически. Открой «Мои сделки» чуть позже."
                     if self.service.is_scanning(owner) else

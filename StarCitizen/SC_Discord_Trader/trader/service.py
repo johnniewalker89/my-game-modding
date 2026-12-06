@@ -5,6 +5,7 @@ import hashlib
 import logging
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from trader.marketplace import DemoMarketplace, MarketError, UexMarketplace
@@ -74,6 +75,26 @@ def owner_trade_type(advertiser: bool, operation: str | None) -> str | None:
     if operation == "sell":
         return "WTS" if advertiser else "WTB"
     return {"trade": "WTT", "rent": "WTR"}.get(operation)
+
+
+@dataclass(frozen=True)
+class AccountActivity:
+    """Сводка использования бота одним участником Discord."""
+
+    last_at: float | None
+    replies: int
+    publications: int
+
+
+def _activity_timestamp(value: object, now: float) -> float | None:
+    """Возвращает прошедшее Unix-время из записи, игнорируя пустые и ошибочные значения."""
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return None
+    try:
+        timestamp = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return timestamp if 0 < timestamp <= now else None
 
 
 class TraderService:
@@ -146,6 +167,24 @@ class TraderService:
             if revision := self._active_connection_revision(account):
                 connections[account["owner_id"]] = revision
         return connections
+
+    def account_activity(self, owner_id: str, since: float, now: float) -> AccountActivity:
+        """Считает действия owner_id с since до now и находит последнее доступное время."""
+        reply_times = [
+            timestamp for row in self.store.all("message", owner_id)
+            if row.get("source") == "outgoing"
+            and (timestamp := _activity_timestamp(row.get("created_at"), now)) is not None
+        ]
+        publication_times = [
+            timestamp for row in self.store.all("advertisement", owner_id)
+            if row.get("source") == "bot"
+            and (timestamp := _activity_timestamp(row.get("created_at"), now)) is not None
+        ]
+        recent_use = self.store.get("account_activity", owner_id) or {}
+        remembered_at = _activity_timestamp(recent_use.get("last_at"), now)
+        last_at = max(max(reply_times, default=0), max(publication_times, default=0), remembered_at or 0)
+        return AccountActivity(last_at or None, sum(at >= since for at in reply_times),
+                               sum(at >= since for at in publication_times))
 
     def disconnect(self, owner_id: str, *, expected_revision: str | None = None) -> bool:
         """Удаляет ключи владельца и сохраняет историю, если выбранное подключение ещё действует."""

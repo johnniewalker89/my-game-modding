@@ -1,6 +1,7 @@
 """Регрессии срока жизни личных окон и гонок при переключении экранов."""
 
 import asyncio
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -446,9 +447,20 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
             store.put("account", {"id": owner_id, "owner_id": owner_id, "username": "fixture",
                                   "secret": vault.encrypt("private-fixture"),
                                   "app_token": vault.encrypt("private-token") if connected else None})
-        history = {"id": "history", "owner_id": "200", "status": "delivered"}
+        now = time.time()
+        history = {"id": "history", "owner_id": "200", "status": "delivered",
+                   "source": "outgoing", "created_at": now - 86400}
         store.put("message", history)
+        store.put("message", {"id": "incoming", "owner_id": "201", "status": "delivered",
+                              "source": "incoming", "created_at": now - 86400})
+        store.put("message", {"id": "older", "owner_id": "201", "status": "delivered",
+                              "source": "outgoing", "created_at": now - 300 * 86400})
+        store.put("advertisement", {"id": "publication", "owner_id": "200",
+                                    "source": "bot", "created_at": now - 75 * 86400})
         await bot.setup_hook()
+        fetch_member = AsyncMock(return_value=SimpleNamespace(display_name="Ник с сервера"))
+        guild = SimpleNamespace(get_member=lambda member_id: SimpleNamespace(display_name="Кешированный ник")
+                                if member_id == 201 else None, fetch_member=fetch_member)
 
         def actor_interaction(*, actor_id=123, admin=True, guild_id=1, source=True, values=()):
             """Создаёт личное нажатие или команду с заданной ролью и выбранным ID."""
@@ -456,8 +468,15 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
             interaction.user = Mock(spec=discord.Member, id=actor_id, roles=[SimpleNamespace(id=99)])
             interaction.user.guild_permissions = discord.Permissions(administrator=admin)
             interaction.guild_id, interaction.channel_id = guild_id, 10
-            interaction.guild = SimpleNamespace(get_member=lambda _: None)
+            interaction.guild = guild
             interaction.data = {"values": values}
+
+            async def defer(*, ephemeral):
+                """Имитирует подтверждение перед загрузкой имён."""
+                self.assertTrue(ephemeral)
+                interaction.response.is_done.return_value = True
+
+            interaction.response.defer = AsyncMock(side_effect=defer)
             return interaction
 
         command = bot.tree.get_command("аккаунты", guild=discord.Object(id=1))
@@ -484,7 +503,47 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<@201>", shown["content"])
         self.assertNotIn("<@202>", shown["content"])
         self.assertNotIn("private", shown["content"])
+        self.assertEqual([item.label for item in listing.children], ["Отключить", "Активность"])
+        fetch_member.assert_not_awaited()
+
+        report = actor_interaction()
+        await listing._scheduled_task(listing.open_activity, report)
+        activity_view = self.visible[10]
+        self.views.append(activity_view)
+        month = report.response.edit_message.await_args.kwargs["content"]
+        self.assertIn("<@200> · есть действия · ответы 1 · публикации 0", month)
+        self.assertIn("<@201> · за период нет записей · ответы 0", month)
+        self.assertNotIn("<@202>", month)
+        self.assertEqual([option.value for option in activity_view.choose_period.options], ["30", "180", "365"])
+        self.assertNotIn(activity_view.choose_account, activity_view.children)
+
+        for days, expected in (("180", "<@200> · есть действия · ответы 1 · публикации 1"),
+                               ("365", "<@201> · есть действия · ответы 1 · публикации 0")):
+            choosing = actor_interaction(values=[days])
+            await activity_view._scheduled_task(activity_view.choose_period, choosing)
+            self.assertIn(expected, choosing.response.edit_message.await_args.kwargs["content"])
+            activity_view = self.visible[10]
+            self.views.append(activity_view)
+
+        bot._remember_account_use("201")
+        selecting_month = actor_interaction(values=["30"])
+        await activity_view._scheduled_task(activity_view.choose_period, selecting_month)
+        self.assertIn("<@201> · есть действия · ответы 0", selecting_month.response.edit_message.await_args.kwargs["content"])
+        activity_view = self.visible[10]
+        self.views.append(activity_view)
+        await activity_view._scheduled_task(activity_view.back_to_accounts, actor_interaction())
+        listing = self.visible[10]
+        self.views.append(listing)
+        open_picker = actor_interaction()
+        await listing._scheduled_task(listing.open_disconnect, open_picker)
+        listing = self.visible[10]
+        self.views.append(listing)
+        open_picker.response.defer.assert_awaited_once_with(ephemeral=True)
         self.assertEqual([option.value for option in listing.choose_account.options], ["200", "201"])
+        self.assertEqual([option.label for option in listing.choose_account.options],
+                         ["Ник с сервера", "Кешированный ник"])
+        fetch_member.assert_awaited_once_with(200)
+        self.assertEqual(listing.choose_account.options[0].description, "Discord ID 200")
 
         selecting = actor_interaction(values=["200"])
         await listing._scheduled_task(listing.choose_account, selecting)
@@ -505,7 +564,7 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
         store.put("account", reconnected)
         stale = actor_interaction()
         await confirmation._scheduled_task(confirmation.confirm, stale)
-        self.assertIn("Подключение уже изменилось", stale.response.edit_message.await_args.kwargs["content"])
+        self.assertIn("Подключение уже изменилось", stale.edit_original_response.await_args.kwargs["content"])
         self.assertEqual(store.get("account", "200"), reconnected)
 
         listing = self.visible[10]
