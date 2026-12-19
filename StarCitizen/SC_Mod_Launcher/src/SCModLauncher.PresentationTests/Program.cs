@@ -96,3 +96,20 @@ menuThread.Start();
 menuThread.Join();
 if (menuFailure != null) throw new Exception("Compiled GUI menu version contract failed.", menuFailure);
 Console.WriteLine("PASS: compiled GUI passes current menu version only to dry-run/apply and agrees with RuSC installation");
+
+var familyCategory = owner.GetMethod("GetRecipeFamilyDisplayCategory", BindingFlags.NonPublic | BindingFlags.Static)!;
+var familySubcategory = owner.GetMethod("GetRecipeFamilyDisplaySubcategory", BindingFlags.NonPublic | BindingFlags.Static)!;
+var familyOrder = owner.GetMethod("GetRecipeFamilySubcategorySortKey", BindingFlags.NonPublic | BindingFlags.Static)!;
+int GetFpsOrder(string name) => (int)familyOrder.Invoke(null, new object[] { "FPS-оружие", name })!;
+var priorOrder = GetFpsOrder("Дробовики");
+foreach (var (saved, label) in new[] { ("Оптика", "Прицелы"), ("Дульные насадки", "Дульные насадки"), ("Подствольное оборудование", "Подствольники") })
+{
+    var entry = new MiningCraftFamilyEntry { Category = "Оружейные насадки", Subcategory = saved };
+    var parent = (string)familyCategory.Invoke(null, new object[] { entry })!;
+    var child = (string)familySubcategory.Invoke(null, new object[] { entry })!;
+    var order = GetFpsOrder(child);
+    if (parent != "FPS-оружие" || child != label || order <= priorOrder)
+        throw new Exception($"Incorrect FPS attachment placement: {parent} / {child}");
+    priorOrder = order;
+}
+Console.WriteLine("PASS: optics, muzzle and underbarrel display at the end of FPS-оружие in order.");

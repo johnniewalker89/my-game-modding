@@ -177,6 +177,10 @@ $questBlockWithHiddenMaterial = "Quest\n\n<EM4>Доступные чертежи
 $questFiltered = Select-SCQuestRewardBlockCategories -Value $questBlockWithHiddenMaterial -SelectedCategoryNames (Get-SCQuestSelectableCategoryNames)
 Assert-True ($questFiltered.Contains('FR-86')) 'Quest filtering should keep visible categories.'
 Assert-True (-not $questFiltered.Contains('Материалы/особое')) 'Quest filtering should remove hidden materials/special category.'
+$retiredWikeloOption = 'questCraftFamily|Материалы/особое|Заказы Wikelo|record:b4b94507-305b-4884-81dd-e3813b24c5e7'
+Assert-True (@(Get-SCQuestSelectedFamilyOptionIds -SelectedOptions @($retiredWikeloOption)).Count -eq 0) 'An old Wikelo family choice must not affect filtering.'
+$questLegacySelection = Select-SCQuestRewardBlockCategories -Value $questBlockWithHiddenMaterial -SelectedCategoryNames @('Корабельные компоненты', 'Материалы/особое')
+Assert-True ($questLegacySelection -match 'FR-86' -and $questLegacySelection -notmatch 'Metamaterial') 'An old category selection must not restore the retired material block.'
 Assert-True (-not $questFiltered.Contains('Metamaterial Test')) 'Quest filtering should remove test metamaterial recipes.'
 $nightFallMergedMiningOptions = Expand-SCMiningCraftFamilyOptionIds -OptionIds @('craftFamily|Корабельные компоненты|Охладители|exact:NightFall')
 Assert-True ($nightFallMergedMiningOptions -contains 'craftFamily|Корабельные компоненты|Охладители|component:SnowBlind-NightFall') 'Mining family filters should migrate old NightFall selection to the merged SnowBlind/NightFall family.'

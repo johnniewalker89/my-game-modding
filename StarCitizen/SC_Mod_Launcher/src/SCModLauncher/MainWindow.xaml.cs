@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private readonly List<RecipeFamilySection> _questCraftFamilySections = new();
     private readonly List<Button> _craftFamilyActionButtons = new();
     private readonly string _rootPath;
-    private const string CurrentLauncherVersion = "2.1.13";
+    private const string CurrentLauncherVersion = "2.1.14";
     private const string GitHubReleasesApiUrl = "https://api.github.com/repos/johnniewalker89/my-game-modding/releases?per_page=30";
     private const string RuScLatestReleaseApiUrl = "https://api.github.com/repos/n1ghter/StarCitizenRu/releases/latest";
     private const string RuScRawBaseUrl = "https://raw.githubusercontent.com/n1ghter/StarCitizenRu";
@@ -194,7 +194,10 @@ public partial class MainWindow : Window
         // Keep their saved selections until those controls can actually receive them.
         _deferredRecipeSelections = _miningCraftFamilySections.Count == 0 && _questCraftFamilySections.Count == 0
             ? selectedOptions.ToDictionary(pair => pair.Key,
-                pair => pair.Value.Where(value => value.StartsWith("craftFamily|", StringComparison.OrdinalIgnoreCase) || value.StartsWith("questCraftFamily|", StringComparison.OrdinalIgnoreCase)).ToList(),
+                pair => pair.Value.Where(value =>
+                    (value.StartsWith("craftFamily|", StringComparison.OrdinalIgnoreCase) || value.StartsWith("questCraftFamily|", StringComparison.OrdinalIgnoreCase))
+                    && !value.StartsWith("questCraftFamily|Материалы/особое|", StringComparison.OrdinalIgnoreCase))
+                    .ToList(),
                 StringComparer.OrdinalIgnoreCase)
             : new(StringComparer.OrdinalIgnoreCase);
 
@@ -902,10 +905,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        var order = new[] { "Корабельные компоненты", "Корабельные орудия", "Добывающие лазеры", "Горное оборудование", "Броня/одежда", "FPS-оружие", "Оружейные насадки", "Материалы/особое" };
+        var order = new[] { "Корабельные компоненты", "Корабельные орудия", "Добывающие лазеры", "Горное оборудование", "Броня/одежда", "FPS-оружие" };
         var groups = index.Families
             .Where(entry => !string.IsNullOrWhiteSpace(entry.OptionId) && (moduleId == "quest" || !entry.QuestOnly))
-            .Where(entry => !entry.Category.Equals("Снаряжение/расходники", StringComparison.OrdinalIgnoreCase))
+            .Where(entry => !entry.Category.Equals("Снаряжение/расходники", StringComparison.OrdinalIgnoreCase)
+                && !entry.Category.Equals("Материалы/особое", StringComparison.OrdinalIgnoreCase))
             .GroupBy(GetRecipeFamilyDisplayCategory)
             .OrderBy(group =>
             {
@@ -1183,6 +1187,16 @@ public partial class MainWindow : Window
             return "Добывающие лазеры";
         }
 
+        if (entry.Category.Equals("Оружейные насадки", StringComparison.OrdinalIgnoreCase))
+        {
+            return entry.Subcategory switch
+            {
+                "Оптика" => "Прицелы",
+                "Подствольное оборудование" => "Подствольники",
+                _ => entry.Subcategory
+            };
+        }
+
         return string.IsNullOrWhiteSpace(entry.Subcategory) ? "Прочее" : entry.Subcategory;
     }
 
@@ -1194,28 +1208,17 @@ public partial class MainWindow : Window
             return 999;
         }
 
-        if (category.Equals("Оружейные насадки", StringComparison.OrdinalIgnoreCase))
+        if (category.Equals("FPS-оружие", StringComparison.OrdinalIgnoreCase))
         {
             return subcategory switch
             {
-                "Оптика" => 0,
-                "Дульные насадки" => 1,
-                "Подствольное оборудование" => 2,
-                _ => 999
+                "Пистолеты" => 900,
+                "Дробовики" => 910,
+                "Прицелы" => 920,
+                "Дульные насадки" => 930,
+                "Подствольники" => 940,
+                _ => 0
             };
-        }
-
-        if (category.Equals("FPS-оружие", StringComparison.OrdinalIgnoreCase))
-        {
-            if (subcategory.Equals("Пистолеты", StringComparison.OrdinalIgnoreCase))
-            {
-                return 900;
-            }
-
-            if (subcategory.Equals("Дробовики", StringComparison.OrdinalIgnoreCase))
-            {
-                return 910;
-            }
         }
 
         return 0;
@@ -1223,7 +1226,10 @@ public partial class MainWindow : Window
 
     private static string GetMiningCraftFamilyCategoryDisplayName(string category)
     {
-        return category.Equals("Оружие", StringComparison.OrdinalIgnoreCase) ? "FPS-оружие" : category;
+        return category.Equals("Оружие", StringComparison.OrdinalIgnoreCase)
+            || category.Equals("Оружейные насадки", StringComparison.OrdinalIgnoreCase)
+            ? "FPS-оружие"
+            : category;
     }
 
     private void UpdateRecipeFamilyVisibility(RecipeFamilySection section)
@@ -1240,7 +1246,11 @@ public partial class MainWindow : Window
                 continue;
             }
 
-            var haystack = string.Join(" ", new[] { entry.Label, entry.Category, entry.Subcategory }
+            var haystack = string.Join(" ", new[]
+                {
+                    entry.Label, entry.Category, entry.Subcategory,
+                    GetRecipeFamilyDisplayCategory(entry), GetRecipeFamilyDisplaySubcategory(entry)
+                }
                 .Concat(entry.Names)
                 .Concat(entry.Resources));
             check.Visibility = haystack.Contains(query, StringComparison.OrdinalIgnoreCase) ? Visibility.Visible : Visibility.Collapsed;

@@ -2,8 +2,8 @@
     [Parameter(Mandatory = $true)][string]$PackagePath,
     [string]$ReleaseCacheBuild = '5.0.0-live.13468618',
     [string]$ReleaseRuScTag = '5.0.0-v145',
-    [string]$StarterFileName = 'global.ini.20261219-5.0.0-v145.starter-clean.bak',
-    [string]$ExpectedVersion = '2.1.13',
+    [string]$StarterFileName = 'global.ini.20261219-5.0.0-v145-2.1.14.starter-clean.bak',
+    [string]$ExpectedVersion = '2.1.14',
     [int]$ExpectedBlueprintCount = 1721
 )
 

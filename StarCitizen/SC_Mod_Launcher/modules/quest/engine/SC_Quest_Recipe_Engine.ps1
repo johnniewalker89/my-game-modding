@@ -68,7 +68,6 @@ $CategoryOrder = @(
     'Броня/одежда',
     'Оружие',
     'Оружейные насадки',
-    'Материалы/особое',
     'Снаряжение/расходники',
     'Не распознано'
 )
@@ -2228,9 +2227,7 @@ function New-ScmdbEnrichmentMap {
             if (-not $product) { continue }
             if ($record.type -eq 'ammo') { $consumableProducts[$product] = $true }
             $item = $itemsByGuid[$product]
-            $familyName = Normalize-SCCraftingProductName -Name ([string]$record.productName)
-            if (($item.attachType -eq 'WeaponAttachment' -and (Get-SCWeaponAttachmentSubcategory -Slot $item.attachSubType)) -or
-                ($familyName -and $FamilyMap[$familyName].category -eq 'Материалы/особое')) {
+            if ($item.attachType -eq 'WeaponAttachment' -and (Get-SCWeaponAttachmentSubcategory -Slot $item.attachSubType)) {
                 $record
             }
         }

@@ -1081,7 +1081,7 @@ function Get-SCQuestSelectedFamilyOptionIds {
             ForEach-Object { [string]$_ } |
             Where-Object {
                 $_.StartsWith('questCraftFamily|', [System.StringComparison]::OrdinalIgnoreCase) -and
-                -not $_.StartsWith('questCraftFamily|Снаряжение/расходники|', [System.StringComparison]::OrdinalIgnoreCase)
+                $_ -notmatch '^questCraftFamily\|(?:Снаряжение/расходники|Материалы/особое)\|'
             }
     )
 
@@ -1303,8 +1303,7 @@ function Get-SCQuestSelectableCategoryNames {
         'Горное оборудование',
         'Броня/одежда',
         'Оружие',
-        'Оружейные насадки',
-        'Материалы/особое'
+        'Оружейные насадки'
     )
 }
 
@@ -1352,7 +1351,7 @@ function Select-SCQuestRewardBlockCategories {
     $selected = @{}
     foreach ($name in @($SelectedCategoryNames)) {
         # Keep the heading recognizable so old generated blocks can be removed.
-        if ($name -ne 'Снаряжение/расходники') { $selected[$name] = $true }
+        if ($name -notin @('Снаряжение/расходники', 'Материалы/особое')) { $selected[$name] = $true }
     }
 
     $selectedFamilies = @{}
