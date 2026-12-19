@@ -997,15 +997,15 @@ function Remove-ReputationRankThreshold {
 
     $amountPattern = '\d+(?:\.\d+)?[KM]?'
     $rankPattern = "(?:<EM\d>)?\[(?:(?:Фракция|Гильдия) )?$amountPattern(?:\s*-\s*$amountPattern|\+)\](?:</EM\d>)?"
-    return [regex]::Replace([string]$Value, "^\s*(?:$rankPattern\s*)+", '')
+    $clean = [regex]::Replace([string]$Value, "^\s*(?:$rankPattern\s*)+", '')
+    return [regex]::Replace($clean, '\s+(?:\[(?:Ф[0-9]+(?:/Г[0-9]+)?|Г[0-9]+)\]\s*)+$', '')
 }
 
 function Set-ReputationRankThreshold {
     param(
         [AllowEmptyString()][string]$Value,
         [int]$Min,
-        [object]$Max,
-        [string]$Scope
+        [object]$Max
     )
 
     $clean = Remove-ReputationRankThreshold -Value $Value
@@ -1013,38 +1013,37 @@ function Set-ReputationRankThreshold {
         return $clean
     }
 
-    $prefix = if ($Scope) { "$Scope " } else { '' }
-    $minText = if ($Scope) { [string]$Min } else { Format-ReputationRankAmount -Amount $Min }
+    $minText = Format-ReputationRankAmount -Amount $Min
     $maxValue = 0
     if ($null -ne $Max -and [int]::TryParse([string]$Max, [ref]$maxValue) -and $maxValue -ge $Min) {
-        $maxText = if ($Scope) { [string]$maxValue } else { Format-ReputationRankAmount -Amount $maxValue }
-        return "[$prefix$minText-$maxText] $clean"
+        $maxText = Format-ReputationRankAmount -Amount $maxValue
+        return "[$minText-$maxText] $clean"
     }
 
-    return "[$prefix$minText+] $clean"
+    return "[$minText+] $clean"
 }
 
-function Get-SharedContractorRankPrefixes {
+function Get-SharedContractorRankThresholds {
     param($Data)
 
-    $prefixes = @{}
-    if ($NoReputationIntel -or $null -eq $Data.scopes) { return $prefixes }
-    $labels = [ordered]@{ FactionReputation = 'Фракция'; Guild = 'Гильдия' }
+    $thresholds = @{}
+    if ($NoReputationIntel -or $null -eq $Data.scopes) { return $thresholds }
+    $labels = [ordered]@{ FactionReputation = 'Ф'; Guild = 'Г' }
     foreach ($scopeName in $labels.Keys) {
         foreach ($property in $Data.scopes.PSObject.Properties) {
             if ($property.Value.scopeName -ne $scopeName) { continue }
             foreach ($rank in @(ConvertTo-Array $property.Value.ranks)) {
                 $key = ([string]$rank.nameKey).TrimStart('@')
-                if ($key -notmatch '^RepScope_Contractor_Rank\d+$' -or $null -eq $rank.minReputation) { continue }
-                if (-not $prefixes.ContainsKey($key)) { $prefixes[$key] = [ordered]@{} }
-                $max = if ($null -ne $rank.rangeXP) { [int]$rank.minReputation + [int]$rank.rangeXP } else { $null }
-                $prefix = Set-ReputationRankThreshold -Value '' -Min ([int]$rank.minReputation) -Max $max -Scope $labels[$scopeName]
-                $prefixes[$key][$scopeName] = $prefix.TrimEnd()
+                $min = 0
+                if ($key -notmatch '^RepScope_Contractor_Rank\d+$' -or
+                    -not [int]::TryParse([string]$rank.minReputation, [ref]$min) -or $min -lt 0) { continue }
+                if (-not $thresholds.ContainsKey($key)) { $thresholds[$key] = [ordered]@{} }
+                $thresholds[$key][$scopeName] = '{0}{1}' -f $labels[$scopeName], $min
             }
         }
     }
 
-    return $prefixes
+    return $thresholds
 }
 
 function Format-ReputationRankAmount {
@@ -4092,7 +4091,7 @@ $descriptionReputationMap = $rewardInfo.DescriptionReputationMap
 $titleRewardMap = $rewardInfo.TitleMap
 $reputationRankThresholdMap = $rewardInfo.ReputationRankThresholds
 $reputationRankRangeMap = ConvertTo-ReputationRankRangeMap -Thresholds $reputationRankThresholdMap
-$sharedContractorRankPrefixes = Get-SharedContractorRankPrefixes -Data $scmdb.Data
+$sharedContractorRankThresholds = Get-SharedContractorRankThresholds -Data $scmdb.Data
 $reputationScopeLocalizationMap = New-ReputationScopeLocalizationMap -Data $scmdb.Data -LocalizationMap $lineValues
 $uniqueBlueprintNames = Get-UniqueBlueprintNames -DescriptionMap $descriptionRewardMap
 $script:BlueprintEnrichment = New-EnrichmentMap -Names $uniqueBlueprintNames
@@ -4210,13 +4209,13 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
         }
     }
 
-    if (-not $NoReputationIntel -and $reputationRankRangeMap.ContainsKey($key)) {
+    if (-not $NoReputationIntel -and ($sharedContractorRankThresholds.ContainsKey($key) -or $reputationRankRangeMap.ContainsKey($key))) {
         $seenReputationRankKeys[$key] = $true
-        $rankRange = $reputationRankRangeMap[$key]
-        $newRankValue = if ($sharedContractorRankPrefixes.ContainsKey($key) -and $sharedContractorRankPrefixes[$key].Count -gt 1) {
-            ($sharedContractorRankPrefixes[$key].Values -join ' ') + ' ' + (Remove-ReputationRankThreshold -Value $currentValue)
+        $newRankValue = if ($sharedContractorRankThresholds.ContainsKey($key)) {
+            '{0} [{1}]' -f (Remove-ReputationRankThreshold -Value $currentValue), ($sharedContractorRankThresholds[$key].Values -join '/')
         }
         else {
+            $rankRange = $reputationRankRangeMap[$key]
             Set-ReputationRankThreshold -Value $currentValue -Min ([int]$rankRange.Min) -Max $rankRange.Max
         }
         if ($newRankValue -ne $currentValue) {

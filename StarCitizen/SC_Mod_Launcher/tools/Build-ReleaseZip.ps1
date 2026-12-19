@@ -1,11 +1,11 @@
 ﻿param(
-    [string]$Version = '2.1.15',
+    [string]$Version = '2.1.16',
     [ValidateSet('Full', 'CurrentRelease')]
     [string]$ValidationProfile = 'CurrentRelease',
     [ValidatePattern('^\d+\.\d+\.\d+-(live|ptu)\.\d+$')]
     [string]$ReleaseCacheBuild = '5.0.0-live.13468618',
     [string]$ReleaseRuScTag = '5.0.0-v145',
-    [string]$StarterFileName = 'global.ini.20261219-5.0.0-v145-2.1.15.starter-clean.bak',
+    [string]$StarterFileName = 'global.ini.20261219-5.0.0-v145-2.1.16.starter-clean.bak',
     [int]$ExpectedBlueprintCount = 1721,
     [string]$WarmupGamePath,
     [switch]$RequireFreshWiki = $true
