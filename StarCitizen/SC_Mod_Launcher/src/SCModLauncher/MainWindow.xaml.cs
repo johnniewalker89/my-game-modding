@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private readonly List<RecipeFamilySection> _questCraftFamilySections = new();
     private readonly List<Button> _craftFamilyActionButtons = new();
     private readonly string _rootPath;
-    private const string CurrentLauncherVersion = "2.1.12";
+    private const string CurrentLauncherVersion = "2.1.13";
     private const string GitHubReleasesApiUrl = "https://api.github.com/repos/johnniewalker89/my-game-modding/releases?per_page=30";
     private const string RuScLatestReleaseApiUrl = "https://api.github.com/repos/n1ghter/StarCitizenRu/releases/latest";
     private const string RuScRawBaseUrl = "https://raw.githubusercontent.com/n1ghter/StarCitizenRu";
@@ -902,7 +902,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var order = new[] { "Корабельные компоненты", "Корабельные орудия", "Добывающие лазеры", "Горное оборудование", "Броня/одежда", "FPS-оружие" };
+        var order = new[] { "Корабельные компоненты", "Корабельные орудия", "Добывающие лазеры", "Горное оборудование", "Броня/одежда", "FPS-оружие", "Оружейные насадки", "Материалы/особое" };
         var groups = index.Families
             .Where(entry => !string.IsNullOrWhiteSpace(entry.OptionId) && (moduleId == "quest" || !entry.QuestOnly))
             .Where(entry => !entry.Category.Equals("Снаряжение/расходники", StringComparison.OrdinalIgnoreCase))
@@ -1194,6 +1194,17 @@ public partial class MainWindow : Window
             return 999;
         }
 
+        if (category.Equals("Оружейные насадки", StringComparison.OrdinalIgnoreCase))
+        {
+            return subcategory switch
+            {
+                "Оптика" => 0,
+                "Дульные насадки" => 1,
+                "Подствольное оборудование" => 2,
+                _ => 999
+            };
+        }
+
         if (category.Equals("FPS-оружие", StringComparison.OrdinalIgnoreCase))
         {
             if (subcategory.Equals("Пистолеты", StringComparison.OrdinalIgnoreCase))
@@ -1420,7 +1431,30 @@ Write-Host "FAMILY_INDEX:$indexPath"
             return null;
         }
 
-        var file = Directory
+        var activeBuildPath = Path.Combine(_rootPath, "modules", "scmdb", "cache", "active-build.json");
+        FileInfo? file = null;
+        if (File.Exists(activeBuildPath))
+        {
+            try
+            {
+                using var selection = JsonDocument.Parse(File.ReadAllText(activeBuildPath, Encoding.UTF8));
+                if (selection.RootElement.TryGetProperty("cacheKey", out var value) &&
+                    value.GetString() is { } key && Regex.IsMatch(key, @"^\d+\.\d+\.\d+-(live|ptu)\.\d+$", RegexOptions.IgnoreCase))
+                {
+                    var requested = new FileInfo(Path.Combine(cacheDir, $"craft-family-index-{key}.json"));
+                    if (requested.Exists)
+                    {
+                        file = requested;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException)
+            {
+                // Older and partially installed launchers still have a legacy cache.
+            }
+        }
+
+        file ??= Directory
             .EnumerateFiles(cacheDir, "craft-family-index-*.json", SearchOption.TopDirectoryOnly)
             .Select(path => new FileInfo(path))
             .OrderByDescending(info => info.LastWriteTimeUtc)

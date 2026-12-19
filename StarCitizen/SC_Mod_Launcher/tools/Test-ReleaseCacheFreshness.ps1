@@ -10,20 +10,22 @@ if ($null -eq $fn) { throw 'Missing release warmup gate' }
 Invoke-Expression $fn.Extent.Text
 $fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('sc-release-freshness-test-' + [guid]::NewGuid().ToString('N'))
 $ProjectDir = $fixtureRoot
+$WarmupGamePath = $fixtureRoot
+$RequireFreshWiki = $false
 $ReleaseCacheBuild = '4.10.3-live.13165946'
 $releaseSeedItems = @('modules\mining\cache\seed.json', 'modules\mining\cache\wiki-item-passports-4.10.3-live.13165946.json')
 $seed = Join-Path $fixtureRoot $releaseSeedItems[0]
 $backend = Join-Path $fixtureRoot 'SC_Mod_Launcher.ps1'
 New-Item -ItemType Directory -Path (Split-Path -Parent $seed) -Force | Out-Null
 function Write-FixtureBackend {
-    param([string[]]$Lines, [string]$Match = 'exact', [string]$Requested = '4.10.3-LIVE.13165946', [switch]$Empty, [switch]$Stale, [switch]$OldCopy, [int]$ExitCode = 0)
+    param([string[]]$Lines, [string]$Match = 'exact', [string]$Requested = '4.10.3-LIVE.13165946', [string]$Published, [switch]$Empty, [switch]$Stale, [switch]$OldCopy, [int]$ExitCode = 0)
     [System.IO.File]::WriteAllText($seed, '{}')
     (Get-Item -LiteralPath $seed).LastWriteTimeUtc = [DateTime]::UtcNow.AddDays(-1)
     $fixture = @{
         lines = @($Lines); refresh = (-not $Stale); oldCopy = [bool]$OldCopy; exitCode = $ExitCode
         passport = @{
             schemaVersion = 3; source = 'Star Citizen Wiki'; cacheKey = $ReleaseCacheBuild; requestedGameVersion = $Requested
-            gameVersion = $(if ($Match -eq 'offline-fallback') { '4.10.2-LIVE.12881860' } else { $Requested })
+            gameVersion = $(if ($Published) { $Published } elseif ($Match -eq 'offline-fallback') { '4.10.2-LIVE.12881860' } else { $Requested })
             versionMatch = $Match; createdAt = '2026-10-31T00:00:00Z'; fallbackFromCacheKey = '4.10.2-live.12913470'
             records = @(@{ identity = 'fixture' })
         }
@@ -75,7 +77,13 @@ try {
     Update-ReleaseCacheSeeds
     Write-FixtureBackend -Lines $fallback -Match 'offline-fallback'
     Update-ReleaseCacheSeeds
-    Write-Host 'Release freshness PASS: 10 invalid cases rejected; fresh and verified explicit Wiki fallback pass.'
+    $RequireFreshWiki = $true
+    Assert-GateRejects -ExpectedReason 'fresh successful cache warmup'
+    Write-FixtureBackend -Lines @('Source Wiki item passports: OK; compatible older build') -Match 'compatible' -Published '4.10.2-LIVE.12881860'
+    Update-ReleaseCacheSeeds
+    Write-FixtureBackend -Lines @('Source Wiki item passports: OK; future build') -Match 'compatible' -Published '5.0.0-LIVE.13468618'
+    Assert-GateRejects -ExpectedReason 'incompatible build'
+    Write-Host 'Release freshness PASS: stale, missing, future and disallowed fallback data rejected. A freshly downloaded previous Wiki patch is valid.'
 }
 finally {
     $resolved = [System.IO.Path]::GetFullPath($fixtureRoot)

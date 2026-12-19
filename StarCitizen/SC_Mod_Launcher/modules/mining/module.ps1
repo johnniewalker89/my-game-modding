@@ -118,9 +118,11 @@ function Get-SCMiningPatchPlan {
         $planetLocationIndexStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         $miningLocationIndex = @{}
         $miningSupplementalIndex = @{}
+        $nyxTerrain = $null
         try {
-            $locationIndex = Get-SCMiningLocationInventoryIndex
+            $locationIndex = Get-SCMiningLocationInventoryIndex -SelectedMethods $selectedMethods
             $miningLocationIndex = $locationIndex.ByKey
+            $nyxTerrain = $locationIndex.NyxTerrain
             if ($null -ne $locationIndex.SupplementalByKey) {
                 $miningSupplementalIndex = $locationIndex.SupplementalByKey
             }
@@ -177,6 +179,17 @@ function Get-SCMiningPatchPlan {
 
             $planetBlockCount++
             $inventory = if ($null -ne $miningLocationInventory) { $miningLocationInventory } else { Read-SCMiningResourceInventoryFromValue -Value $current }
+            if ($normalizedLocationKey -eq 'Nyx1_Desc' -and $null -ne $nyxTerrain) {
+                $localized = Read-SCMiningResourceInventoryFromValue -Value $current
+                if (Test-SCMiningCleanResourceSourceValue -Value $current) {
+                    $planetInventoryCache[$key] = ConvertTo-SCMiningPlanetResourceInventoryCacheRecord -Inventory $localized
+                    $planetInventoryCacheChanged = $true
+                }
+                elseif ($planetInventoryCache.ContainsKey($key)) {
+                    $localized = ConvertFrom-SCMiningPlanetResourceInventoryCacheRecord -Record $planetInventoryCache[$key]
+                }
+                $inventory = Merge-SCMiningNyxInventory -Terrain $nyxTerrain.Inventory -Localization $localized
+            }
             if ($null -eq $miningLocationInventory -and (Test-SCMiningCleanResourceSourceValue -Value $current) -and (Test-SCMiningResourceInventoryUsable -Inventory $inventory)) {
                 $planetInventoryCache[$key] = ConvertTo-SCMiningPlanetResourceInventoryCacheRecord -Inventory $inventory
                 $planetInventoryCacheChanged = $true
@@ -198,6 +211,9 @@ function Get-SCMiningPatchPlan {
             }
 
             $additionalLocationBlocks = New-Object System.Collections.Generic.List[string]
+            if ($normalizedLocationKey -eq 'Nyx1_Desc' -and $nyxTerrain.Hint) {
+                $additionalLocationBlocks.Add([string]$nyxTerrain.Hint)
+            }
             if ($miningSupplementalIndex.ContainsKey($normalizedLocationKey)) {
                 foreach ($section in @($miningSupplementalIndex[$normalizedLocationKey])) {
                     $sectionCacheKey = $planetCraftBlockOptionKey + '::section::' + (Get-SCMiningInventorySignature -Inventory $section.Inventory)
@@ -321,6 +337,13 @@ function Get-SCMiningPatchPlan {
         $operations = Merge-SCMiningReplaceOperations -Operations @($stripPlan.Operations) -BaseValues $Context.Values
         $stripLoreMetadata = $stripPlan.Metadata
     }
+    else {
+        $restoredLore = @(New-SCMiningLoreRestoreOperations -Context $Context -Values $workingValues)
+        if ($restoredLore.Count -gt 0) {
+            $operations = Merge-SCMiningReplaceOperations -Operations (@($operations) + $restoredLore) -BaseValues $Context.Values
+        }
+        $stripLoreMetadata.restoredDescriptions = $restoredLore.Count
+    }
     $finalizeStopwatch.Stop()
     $timings['finalizeMs'] = $finalizeStopwatch.ElapsedMilliseconds
     Write-Host 'Progress: mining finalize done'
@@ -419,7 +442,16 @@ function New-SCMiningItemCraftHintOperations {
                 continue
             }
 
+            if ($blueprint.is_consumable -or
+                ((Get-SCMiningBlueprintOutputType -Blueprint $blueprint) -eq 'Weapon Attachment' -and
+                 -not (Get-SCWeaponAttachmentSubcategory -Slot ([string]$blueprint.output.attachSubType)))) {
+                continue
+            }
             $resources = @(Get-SCMiningBlueprintResourceNames -Blueprint $blueprint)
+            if ((Get-SCMiningBlueprintOutputType -Blueprint $blueprint) -eq 'Weapon Attachment' -or
+                @($blueprint.alternative_ingredients | Where-Object { $null -ne $_ }).Count -gt 0) {
+                $resources = @(Get-SCCraftingIngredientHints -Recipe $blueprint)
+            }
             if ($resources.Count -eq 0) {
                 $skippedNoIngredients++
                 continue
@@ -1174,40 +1206,141 @@ function Add-SCMiningOwnedMarker {
     return @($result.ToArray())
 }
 
+function Get-SCMiningLoreHintIndex {
+    param([AllowEmptyString()][string]$Value)
+
+    if ([string]::IsNullOrWhiteSpace($Value)) { return -1 }
+    $rawIndex = Get-SCMiningRawResourceBlockIndex -Value $Value
+    $craftIndex = $Value.IndexOf((Get-SCMiningCraftHeader), [System.StringComparison]::Ordinal)
+    $utilityIndex = Get-SCMiningUtilityHintBlockIndex -Value $Value
+    $firstIndex = -1
+    foreach ($index in @($rawIndex, $craftIndex, $utilityIndex)) {
+        if ($index -ge 0 -and ($firstIndex -lt 0 -or $index -lt $firstIndex)) { $firstIndex = $index }
+    }
+    return $firstIndex
+}
+
 function Remove-SCMiningLoreDescriptionPrefix {
     param([AllowEmptyString()][string]$Value)
 
-    if ([string]::IsNullOrWhiteSpace($Value)) {
-        return [string]$Value
+    $firstIndex = Get-SCMiningLoreHintIndex -Value $Value
+    if ($firstIndex -lt 0) { return [string]$Value }
+    return (Trim-SCMiningEncodedLeadingBreaks -Value $Value.Substring($firstIndex))
+}
+
+function New-SCMiningLoreRestoreOperations {
+    param($Context, [hashtable]$Values)
+
+    if (-not $Context.GlobalIniPath) { return }
+    $launcherRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    $directories = @($Context.BackupDirectory, (Join-Path $launcherRoot 'backups')) |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
+        Select-Object -Unique
+    if (-not $directories) { return }
+
+    $source = Get-SCLocalizationSource -GlobalIniPath $Context.GlobalIniPath
+    $recorded = New-Object System.Collections.Generic.List[object]
+    $clean = $null
+    $metadataFiles = @(foreach ($directory in $directories) {
+        Get-ChildItem -LiteralPath $directory -Filter 'global.ini*.bak.meta.json' -File
+    }) | Sort-Object -Property LastWriteTimeUtc -Descending
+    foreach ($metadataFile in $metadataFiles) {
+        try {
+            $metadata = Get-Content -LiteralPath $metadataFile.FullName -Encoding UTF8 -Raw | ConvertFrom-Json
+        }
+        catch {
+            continue
+        }
+
+        $backupPath = $metadataFile.FullName.Substring(0, $metadataFile.FullName.Length - '.meta.json'.Length)
+        if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) { continue }
+        $sameLocale = $source.Localization.tagName -and $source.Localization.tagName -eq $metadata.localization.tagName
+        $sameGameBuild = $source.Build -and $source.Build -eq $metadata.sourceGameBuild
+        $sameSource = if ($source.Localization.tagName -or $metadata.localization.tagName) { $sameLocale } else { $sameGameBuild }
+
+        if ($metadata.loreHiddenKeys -and $sameSource -and $metadata.sourceGlobalIniPath -eq $source.Path) {
+            $recorded.Add([pscustomobject]@{ Path = $backupPath; Sha256 = $metadata.sha256; Keys = @($metadata.loreHiddenKeys) })
+        }
+        elseif ($null -eq $clean -and $sameLocale -and $metadata.kind -eq 'clean' -and $metadata.localization.globalIniSha256 -eq $metadata.sha256) {
+            $clean = [pscustomobject]@{ Path = $backupPath; Sha256 = $metadata.sha256; Keys = $null }
+        }
     }
 
-    $indexes = New-Object System.Collections.Generic.List[int]
-
-    $rawIndex = Get-SCMiningRawResourceBlockIndex -Value $Value
-    if ($rawIndex -ge 0) {
-        $indexes.Add($rawIndex)
+    $candidates = @{}
+    foreach ($record in $recorded) {
+        foreach ($key in $record.Keys) {
+            if ($Context.Values.ContainsKey($key)) { $candidates[$key] = $true }
+        }
     }
-
-    $craftIndex = ([string]$Value).IndexOf((Get-SCMiningCraftHeader), [System.StringComparison]::Ordinal)
-    if ($craftIndex -ge 0) {
-        $indexes.Add($craftIndex)
+    if ($clean) {
+        $headings = @((Get-SCMiningCraftHeader), ('<EM4>' + (Get-SCMiningRefineryYieldHintLabel)), ('<EM4>' + (Get-SCMiningLocationTradeHintLabel)), ('<EM4>' + (Get-SCMiningLocationTradeLegacyHintLabel)))
+        foreach ($key in $Context.Values.Keys) {
+            if ($key -notmatch '(?i)_desc(?:,|$)|_description(?:,|$)') { continue }
+            $original = Trim-SCMiningEncodedLeadingBreaks -Value ([string]$Context.Values[$key])
+            foreach ($heading in $headings) {
+                if ($original.StartsWith($heading, [System.StringComparison]::Ordinal)) {
+                    $candidates[$key] = $true
+                    break
+                }
+            }
+        }
     }
+    if ($candidates.Count -eq 0) { return }
 
-    $utilityIndex = Get-SCMiningUtilityHintBlockIndex -Value $Value
-    if ($utilityIndex -ge 0) {
-        $indexes.Add($utilityIndex)
+    $sources = @($recorded.ToArray())
+    if ($clean) { $sources += $clean }
+    foreach ($backup in $sources) {
+        $remaining = @{}
+        $keys = if ($backup.Keys) { $backup.Keys } else { @($candidates.Keys) }
+        foreach ($key in $keys) {
+            if (-not $candidates.ContainsKey($key)) { continue }
+            $current = Trim-SCMiningEncodedLeadingBreaks -Value ([string]$Values[$key])
+            if ($current -and (Get-SCMiningLoreHintIndex -Value $current) -ne 0) {
+                $candidates.Remove($key)
+                continue
+            }
+            $remaining[$key] = $true
+        }
+        if ($remaining.Count -eq 0 -or -not $backup.Sha256 -or (Get-SCFileSha256 -Path $backup.Path) -ne $backup.Sha256) { continue }
+
+        $encoding = (Get-SCTextEncodingInfo -Path $backup.Path).Encoding
+        $reader = [System.IO.StreamReader]::new($backup.Path, $encoding, $true)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) {
+                $separator = $line.IndexOf('=')
+                if ($separator -lt 1) { continue }
+                $key = $line.Substring(0, $separator).Trim()
+                if (-not $remaining.ContainsKey($key)) { continue }
+                $original = $line.Substring($separator + 1)
+                $hintIndex = Get-SCMiningLoreHintIndex -Value $original
+                if ($hintIndex -eq 0 -or [string]::IsNullOrWhiteSpace($original)) { continue }
+
+                $currentValue = [string]$Values[$key]
+                $current = Trim-SCMiningEncodedLeadingBreaks -Value $currentValue
+                $prefix = if ($hintIndex -gt 0) { Trim-SCMiningEncodedTrailingBreaks -Value $original.Substring(0, $hintIndex) } else { $original }
+                if ([string]::IsNullOrWhiteSpace($prefix)) { continue }
+                $restored = if (-not $current) { $prefix } else { (Trim-SCMiningEncodedTrailingBreaks -Value $prefix) + '\n\n' + $current }
+                if ($restored -ne $currentValue) {
+                    [pscustomobject]@{
+                        ModuleId = 'mining'
+                        OptionId = 'restoreLoreDescriptions'
+                        Key = $key
+                        Operation = 'replaceValue'
+                        OriginalValue = $currentValue
+                        NewValue = $restored
+                        OwnedMarkers = @('SC_LORE_DESCRIPTION_RESTORE')
+                    }
+                }
+                $remaining.Remove($key)
+                $candidates.Remove($key)
+                if ($remaining.Count -eq 0) { break }
+            }
+        }
+        finally {
+            $reader.Dispose()
+        }
+        if ($candidates.Count -eq 0) { break }
     }
-
-    if ($indexes.Count -eq 0) {
-        return [string]$Value
-    }
-
-    $firstIndex = [int]($indexes | Sort-Object | Select-Object -First 1)
-    if ($firstIndex -le 0) {
-        return (Trim-SCMiningEncodedLeadingBreaks -Value ([string]$Value))
-    }
-
-    return (Trim-SCMiningEncodedLeadingBreaks -Value (([string]$Value).Substring($firstIndex)))
 }
 
 function Get-SCMiningUtilityHintBlockIndex {
@@ -1278,7 +1411,7 @@ function Get-SCMiningCachedMiningData {
         throw "Mining data cache is missing for SCMDB version $($scmdbCache.Version). Refresh cache before applying."
     }
 
-    return (Get-Content -Raw -LiteralPath $cachePath | ConvertFrom-Json)
+    return (Get-Content -Raw -Encoding UTF8 -LiteralPath $cachePath | ConvertFrom-Json)
 }
 
 function Get-SCMiningMiningDataCachePath {
@@ -1289,6 +1422,8 @@ function Get-SCMiningMiningDataCachePath {
 }
 
 function Get-SCMiningLocationInventoryIndex {
+    param([string[]]$SelectedMethods = @(Get-SCMiningMethodOrder))
+
     $data = Get-SCMiningCachedMiningData
     $locationByName = @{}
     $locationByPreset = @{}
@@ -1350,12 +1485,93 @@ function Get-SCMiningLocationInventoryIndex {
         }
     }
 
+    $nyxTerrain = Get-SCMiningNyxTerrain -MiningData $data -SelectedMethods $SelectedMethods
+    if ($null -ne $nyxTerrain) { $byKey['Nyx1_Desc'] = $nyxTerrain.Inventory }
+
     return [pscustomobject]@{
         ByKey = $byKey
+        NyxTerrain = $nyxTerrain
         SupplementalByKey = $supplementalByKey
         Warnings = @($warnings.ToArray())
         SourceVersion = [string]$data.version
     }
+}
+
+function Get-SCMiningNyxTerrain {
+    param([object]$MiningData, [string[]]$SelectedMethods = @(Get-SCMiningMethodOrder))
+
+    $planet = @($MiningData.terrainLocations | Where-Object { $_.planet -eq 'nyx1' }) | Select-Object -First 1
+    if ($null -eq $planet) { return $null }
+
+    $inventory = New-SCMiningEmptyResourceInventory
+    $layerLabels = @{
+        granite_01 = 'Гранит I'; granite_02 = 'Гранит II'; limestone_02 = 'Известняк'
+        arid_01 = 'Сухая почва'; balanced_01 = 'Почва средней влажности'; semi_arid_01 = 'Полусухая почва'
+        Grass_High = 'Высокая трава'; Grass_Low = 'Низкая трава'
+        LooseRock = 'Каменная россыпь'; Water_Stagnant = 'Стоячая вода'
+    }
+    $methods = @{
+        SpaceShip_Mineables = Get-SCMiningShipCode
+        GroundVehicle_Mineables = Get-SCMiningGroundCode
+        FPS_Mineables = Get-SCMiningHandCode
+    }
+    $methodLabels = @{
+        (Get-SCMiningShipCode) = 'корабль'
+        (Get-SCMiningGroundCode) = 'ROC'
+        (Get-SCMiningHandCode) = 'вручную'
+    }
+
+    $lines = foreach ($layer in @($planet.terrainLayers)) {
+        $byMethod = @{}
+        foreach ($deposit in @($layer.deposits)) {
+            $method = $methods[[string]$deposit.miningGroup]
+            $composition = $MiningData.compositions.PSObject.Properties[[string]$deposit.compositionGuid].Value
+            $resource = Get-SCMiningDisplayMaterialName -Name ([string]$composition.name)
+            if (-not $method -or -not $resource) { continue }
+
+            $resources = $inventory.ResourcesByMethod[$method]
+            if (-not $resources.Contains($resource)) { $resources.Add($resource) }
+            if ($method -notin $SelectedMethods) { continue }
+            if (-not $byMethod.ContainsKey($method)) {
+                $byMethod[$method] = New-Object System.Collections.Generic.List[string]
+            }
+            $byMethod[$method].Add($resource)
+        }
+
+        $label = $layerLabels[[string]$layer.name]
+        if ($label -and $byMethod.Count -gt 0) {
+            $parts = foreach ($method in Get-SCMiningMethodOrder) {
+                if ($byMethod.ContainsKey($method)) {
+                    $names = @($byMethod[$method] | Sort-Object -Unique)
+                    ("{0}: {1}" -f $methodLabels[$method], ($names -join ', '))
+                }
+            }
+            "$label — " + ($parts -join '; ')
+        }
+    }
+
+    return [pscustomobject]@{
+        Inventory = Normalize-SCMiningResourceInventory -Inventory $inventory
+        Hint = if (@($lines).Count -gt 0) { '<EM4>Ориентиры по грунтам Nyx I</EM4>\n' + ($lines -join '\n') } else { '' }
+    }
+}
+
+function Merge-SCMiningNyxInventory {
+    param([object]$Terrain, [object]$Localization)
+
+    $result = New-SCMiningEmptyResourceInventory
+    foreach ($inventory in @($Terrain, $Localization)) {
+        foreach ($method in Get-SCMiningMethodOrder) {
+            foreach ($value in @($inventory.ResourcesByMethod[$method])) {
+                $name = Normalize-SCMiningResourceName -Name $value
+                $resources = $result.ResourcesByMethod[$method]
+                if ($name -and -not $resources.Contains($name)) { $resources.Add($name) }
+            }
+        }
+        foreach ($value in @($inventory.CollectableResources)) { $result.CollectableResources.Add($value) }
+        foreach ($value in @($inventory.CreatureResources)) { $result.CreatureResources.Add($value) }
+    }
+    return Normalize-SCMiningResourceInventory -Inventory $result
 }
 
 function Get-SCMiningSupplementalLocationMap {
@@ -1721,10 +1937,7 @@ function Read-SCMiningScmdbCache {
         throw 'SCMDB cache is missing. Refresh cache before applying.'
     }
 
-    $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'scmdb-*.json' -File |
-        Where-Object { $_.Name -notlike '*.meta.json' -and $_.Name -match '(?i)-live\.' } |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
+    $cacheFile = Get-SCActiveScmdbCacheFile -CacheDirectory $cacheDir
     if ($null -eq $cacheFile) {
         throw 'SCMDB cache is missing. Refresh cache before applying.'
     }
@@ -1777,7 +1990,7 @@ function Get-SCMiningCachedWikiBlueprints {
     }
     else {
         $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'wiki-blueprints-*.json' -File |
-            Where-Object { $_.Name -match '(?i)-live\.' } |
+            Where-Object { $_.Name -match '(?i)-(live|ptu)\.' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
     }
@@ -1829,7 +2042,7 @@ function Get-SCMiningCachedItemPassports {
     else {
         $cacheFile = Get-ChildItem -LiteralPath $cacheDir -File |
             Where-Object { $_.Name -match '^(?:wiki|erkul)-item-passports-.*\.json$' } |
-            Where-Object { $_.Name -match '(?i)-live\.' } |
+            Where-Object { $_.Name -match '(?i)-(live|ptu)\.' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
     }
@@ -1867,32 +2080,52 @@ function Get-SCMiningLegacyItemPassportCachePath {
 function Write-SCMiningItemPassportCache {
     param(
         [string]$CacheKey,
-        [hashtable]$Headers
+        [hashtable]$Headers,
+        [version]$TargetPatch
     )
 
     $wikiVersions = Get-SCMiningWikiGameVersions -Headers $Headers
-    $wikiVersion = Resolve-SCMiningWikiGameVersion -CacheKey $CacheKey -Versions $wikiVersions
-    $records = New-Object System.Collections.Generic.List[object]
-    foreach ($endpoint in Get-SCMiningWikiPassportEndpoints) {
-        $page = 1
-        $lastPage = 1
-        do {
-            $result = Invoke-SCMiningWikiItemPage -Type ([string]$endpoint.Type) -Page $page -WikiVersion ([string]$wikiVersion.Code) -Headers $Headers
-            foreach ($item in @($result.data)) {
-                $record = ConvertTo-SCMiningWikiItemPassportRecord -Entry $item -Kind ([string]$endpoint.Kind)
-                if ($null -ne $record) {
-                    $records.Add($record)
-                }
-            }
+    $candidates = @(Resolve-SCMiningWikiGameVersion -CacheKey $CacheKey -Versions $wikiVersions -TargetPatch $TargetPatch -All)
+    $wikiVersion = $null
+    foreach ($candidate in $candidates) {
+        $records = New-Object System.Collections.Generic.List[object]
+        try {
+            foreach ($endpoint in Get-SCMiningWikiPassportEndpoints) {
+                $page = 1
+                $lastPage = 1
+                do {
+                    $result = Invoke-SCMiningWikiItemPage -Type ([string]$endpoint.Type) -Page $page -WikiVersion ([string]$candidate.Code) -Headers $Headers
+                    if ($null -eq $result -or -not $result.PSObject.Properties['data']) {
+                        throw 'Star Citizen Wiki returned no item data for this build.'
+                    }
+                    foreach ($item in @($result.data)) {
+                        $record = ConvertTo-SCMiningWikiItemPassportRecord -Entry $item -Kind ([string]$endpoint.Kind)
+                        if ($null -ne $record) {
+                            $records.Add($record)
+                        }
+                    }
 
-            if ($null -ne $result.meta -and $null -ne $result.meta.last_page) {
-                $lastPage = [Math]::Max(1, [int]$result.meta.last_page)
+                    if ($null -ne $result.meta -and $null -ne $result.meta.last_page) {
+                        $lastPage = [Math]::Max(1, [int]$result.meta.last_page)
+                    }
+                    $page++
+                } while ($page -le $lastPage)
             }
-            $page++
-        } while ($page -le $lastPage)
+        }
+        catch {
+            $status = [int]$_.Exception.Response.StatusCode
+            if ($status -in 404, 422 -or $_.Exception.Message -eq 'Star Citizen Wiki returned no item data for this build.') {
+                continue
+            }
+            throw
+        }
+        if ($records.Count -gt 0) {
+            $wikiVersion = $candidate
+            break
+        }
     }
 
-    if ($records.Count -eq 0) {
+    if ($null -eq $wikiVersion) {
         throw 'Star Citizen Wiki returned no item passport records.'
     }
 
@@ -1916,8 +2149,7 @@ function Write-SCMiningItemPassportCache {
     }
 
     $json = $payload | ConvertTo-Json -Depth 12
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($cachePath, $json, $encoding)
+    Write-SCAtomicCacheText -Path $cachePath -Text $json
     return $cachePath
 }
 
@@ -1936,7 +2168,7 @@ function Get-SCMiningWikiPassportEndpoints {
 function ConvertTo-SCMiningWikiGameVersion {
     param([string]$CacheKey)
 
-    return ([string]$CacheKey -replace '(?i)-live\.', '-LIVE.')
+    return ([string]$CacheKey -replace '(?i)-live\.', '-LIVE.' -replace '(?i)-ptu\.', '-PTU.')
 }
 
 function Get-SCMiningWikiGameVersions {
@@ -1963,59 +2195,39 @@ function Get-SCMiningWikiGameVersionParts {
 function Resolve-SCMiningWikiGameVersion {
     param(
         [Parameter(Mandatory = $true)][string]$CacheKey,
-        [Parameter(Mandatory = $true)][object]$Versions
+        [Parameter(Mandatory = $true)][object]$Versions,
+        [version]$TargetPatch,
+        [switch]$All
     )
 
     $requestedCode = ConvertTo-SCMiningWikiGameVersion -CacheKey $CacheKey
-    $requestedParts = Get-SCMiningWikiGameVersionParts -Version $requestedCode
-    if ($null -eq $requestedParts) {
+    $requested = Get-SCCacheBuildParts -Version $requestedCode
+    if ($null -eq $requested) {
         throw "Cannot resolve Wiki game version for invalid SCMDB cache key: $CacheKey"
     }
+    if ($null -eq $TargetPatch) { $TargetPatch = $requested.Patch }
 
-    $entries = if ($null -ne $Versions -and $null -ne $Versions.PSObject.Properties['data']) {
-        @($Versions.data)
+    $entries = if ($Versions.PSObject.Properties['data']) { @($Versions.data) } else { @($Versions) }
+    $ordered = @(Get-SCOrderedDataVersions -Entries $entries -VersionProperty 'code' -TargetPatch $TargetPatch)
+    if ($ordered.Count -eq 0) {
+        throw "Star Citizen Wiki has no item data for $TargetPatch or an earlier patch."
     }
-    else {
-        @($Versions)
+
+    $preferred = $ordered[0]
+    $preferredParts = Get-SCCacheBuildParts -Version ([string]$preferred.code)
+    $exact = $ordered | Where-Object { [string]$_.code -eq $requestedCode } | Select-Object -First 1
+    if ($null -ne $exact -and $preferredParts.Patch -eq $requested.Patch -and $preferredParts.IsLive -eq $requested.IsLive) {
+        $preferred = $exact
     }
 
-    $available = @($entries | ForEach-Object {
-        $code = [string]$_.code
-        $parts = Get-SCMiningWikiGameVersionParts -Version $code
-        if ($null -ne $parts) {
-            [pscustomobject]@{
-                Code = $code
-                Branch = [string]$parts.Branch
-                Channel = [string]$parts.Channel
-                Build = [long]$parts.Build
-            }
-        }
-    })
-
-    $exact = $available | Where-Object { [string]$_.Code -eq $requestedCode } | Select-Object -First 1
-    if ($null -ne $exact) {
-        return [pscustomobject]@{
+    $candidates = @($preferred)
+    if ($All) { $candidates += @($ordered | Where-Object { $_.code -ne $preferred.code }) }
+    foreach ($candidate in $candidates) {
+        [pscustomobject]@{
             RequestedCode = $requestedCode
-            Code = [string]$exact.Code
-            Match = 'exact'
+            Code = [string]$candidate.code
+            Match = if ([string]$candidate.code -eq $requestedCode -and $requested.Patch -eq $TargetPatch) { 'exact' } else { 'compatible' }
         }
-    }
-
-    $compatible = $available |
-        Where-Object {
-            [string]$_.Branch -eq [string]$requestedParts.Branch -and
-            [string]$_.Channel -eq [string]$requestedParts.Channel
-        } |
-        Sort-Object -Property @{ Expression = { [long]$_.Build }; Descending = $true } |
-        Select-Object -First 1
-    if ($null -eq $compatible) {
-        throw "Star Citizen Wiki has no LIVE item data for SCMDB branch $($requestedParts.Branch)."
-    }
-
-    return [pscustomobject]@{
-        RequestedCode = $requestedCode
-        Code = [string]$compatible.Code
-        Match = 'compatible'
     }
 }
 
@@ -2760,7 +2972,8 @@ function New-SCMiningCraftFamilyOptionId {
 function Write-SCMiningCraftFamilyIndexCache {
     param(
         [string]$CacheKey,
-        [object[]]$Blueprints
+        [object[]]$Blueprints,
+        [object]$MissionData
     )
 
     $planetCraftMap = New-SCMiningPlanetCraftMap -Blueprints @($Blueprints)
@@ -2818,7 +3031,7 @@ function Write-SCMiningCraftFamilyIndexCache {
     }
 
     )
-    $families += @(Get-SCMiningQuestOnlyRewardFamilies -CacheKey $CacheKey -ExistingFamilies $families)
+    $families += @(Get-SCMiningQuestOnlyRewardFamilies -CacheKey $CacheKey -ExistingFamilies $families -MissionData $MissionData)
     $payload = [pscustomobject]@{
         cacheKey = [string]$CacheKey
         createdAt = (Get-Date).ToString('o')
@@ -2839,19 +3052,21 @@ function Write-SCMiningCraftFamilyIndexCache {
     }
 
     $json = $payload | ConvertTo-Json -Depth 10
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($cachePath, $json, $encoding)
+    Write-SCAtomicCacheText -Path $cachePath -Text $json
     return $cachePath
 }
 
 function Get-SCMiningQuestOnlyRewardFamilies {
-    param([string]$CacheKey, [object[]]$ExistingFamilies)
+    param([string]$CacheKey, [object[]]$ExistingFamilies, [object]$MissionData)
 
     $path = Join-Path $PSScriptRoot 'data\quest-reward-families.json'
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return @() }
-    $scmdb = Read-SCMiningScmdbCache
-    if ($null -eq $scmdb -or $scmdb.Version -ne $CacheKey) { return @() }
-    $rewards = @(Get-SCMiningScmdbRewardBlueprintRecords -Scmdb $scmdb.Data)
+    if ($null -eq $MissionData) {
+        $scmdb = Read-SCMiningScmdbCache
+        if ($null -eq $scmdb -or $scmdb.Version -ne $CacheKey) { return @() }
+        $MissionData = $scmdb.Data
+    }
+    $rewards = @(Get-SCMiningScmdbRewardBlueprintRecords -Scmdb $MissionData)
     $knownNames = @{}
     foreach ($entry in @($ExistingFamilies)) {
         foreach ($name in @($entry.names)) { $knownNames[[string]$name] = $true }
@@ -3195,6 +3410,7 @@ function Normalize-SCMiningResourceName {
     $aliases = @{
         'Alumium' = 'Aluminum'
         'Aluminium' = 'Aluminum'
+        'Savrillium' = 'Savrilium'
         'Raw Ice' = 'Ice'
         'Raw Silicon' = 'Silicon'
     }
@@ -3247,13 +3463,15 @@ function Get-SCMiningPlanetCategoryOrder {
         (Get-SCMiningPlanetCategoryShipWeapons),
         (Get-SCMiningPlanetCategoryMiningEquipment),
         (Get-SCMiningPlanetCategoryArmor),
-        (Get-SCMiningPlanetCategoryWeapons)
+        (Get-SCMiningPlanetCategoryWeapons),
+        'Оружейные насадки'
     )
 }
 
 function Get-SCMiningPlanetBlueprintCategory {
     param([object]$Blueprint)
 
+    if ($Blueprint.is_consumable) { return $null }
     $type = Get-SCMiningBlueprintOutputType -Blueprint $Blueprint
     if ($type -in @('Shield', 'Quantum Drive', 'Power Plant', 'Cooler', 'Radar')) {
         return (Get-SCMiningPlanetCategoryShipComponents)
@@ -3261,7 +3479,9 @@ function Get-SCMiningPlanetBlueprintCategory {
     if ($type -eq 'Weapon Mining') {
         return (Get-SCMiningPlanetCategoryMiningEquipment)
     }
-    if ($type -in @('Mining Modifier', 'Salvage Modifier') -or ($type -eq 'Container' -and (Get-SCMiningBlueprintOutputName -Blueprint $Blueprint -Reward $null) -match '(?i)\bOre\s+Pod$')) {
+    if ($type -in @('Mining Modifier', 'Salvage Modifier', 'Mining Gadget') -or
+        ($type -eq 'Tractor Beam' -and [string]$Blueprint.output_class -eq 'grin_tractor_01') -or
+        ($type -eq 'Container' -and (Get-SCMiningBlueprintOutputName -Blueprint $Blueprint -Reward $null) -match '(?i)\bOre\s+Pod$')) {
         return (Get-SCMiningPlanetCategoryMiningEquipment)
     }
     if ($type -eq 'Weapon Gun') {
@@ -3276,6 +3496,7 @@ function Get-SCMiningPlanetBlueprintCategory {
     if ($type -eq 'FPS Weapon') {
         return (Get-SCMiningPlanetCategoryWeapons)
     }
+    if ($type -eq 'Weapon Attachment' -and (Get-SCWeaponAttachmentSubcategory -Slot ([string]$Blueprint.output.attachSubType))) { return 'Оружейные насадки' }
     return $null
 }
 
@@ -3311,6 +3532,8 @@ function Get-SCMiningPlanetBlueprintSubcategory {
     if ($Category -eq (Get-SCMiningPlanetCategoryMiningEquipment)) {
         if ($type -eq 'Weapon Mining') { return (Get-SCMiningPlanetSubcategoryMiningLasers) }
         if ($type -eq 'Mining Modifier') { return (Get-SCMiningPlanetSubcategoryMiningModules) }
+        if ($type -eq 'Mining Gadget') { return 'Горные гаджеты' }
+        if ($type -eq 'Tractor Beam') { return 'Ручные инструменты' }
         if ($type -eq 'Salvage Modifier') { return 'Модули утилизации' }
         if ($type -eq 'Container') { return (Get-SCMiningPlanetSubcategoryOrePods) }
         return (Get-SCMiningPlanetTextOther)
@@ -3341,6 +3564,8 @@ function Get-SCMiningPlanetBlueprintSubcategory {
         return (Get-SCMiningPlanetSubcategoryRifles)
     }
 
+    if ($Category -eq 'Оружейные насадки') { return (Get-SCWeaponAttachmentSubcategory -Slot ([string]$Blueprint.output.attachSubType)) }
+
     return '__none'
 }
 
@@ -3353,7 +3578,8 @@ function Get-SCMiningPlanetSubcategoryRank {
     $orders = @{
         (Get-SCMiningPlanetCategoryShipComponents) = @((Get-SCMiningPlanetSubcategoryShields), (Get-SCMiningPlanetSubcategoryQuantumDrives), (Get-SCMiningPlanetSubcategoryPowerPlants), (Get-SCMiningPlanetSubcategoryCoolers), (Get-SCMiningPlanetSubcategoryRadars), (Get-SCMiningPlanetTextOther))
         (Get-SCMiningPlanetCategoryShipWeapons) = @((Get-SCMiningPlanetSubcategoryEnergy), (Get-SCMiningPlanetSubcategoryBallistics), (Get-SCMiningPlanetSubcategoryHybrid), (Get-SCMiningPlanetSubcategoryMiningLasers), (Get-SCMiningPlanetTextOther))
-        (Get-SCMiningPlanetCategoryMiningEquipment) = @((Get-SCMiningPlanetSubcategoryMiningLasers), (Get-SCMiningPlanetSubcategoryMiningModules), 'Модули утилизации', (Get-SCMiningPlanetSubcategoryOrePods), (Get-SCMiningPlanetTextOther))
+        (Get-SCMiningPlanetCategoryMiningEquipment) = @((Get-SCMiningPlanetSubcategoryMiningLasers), (Get-SCMiningPlanetSubcategoryMiningModules), 'Модули утилизации', 'Горные гаджеты', 'Ручные инструменты', (Get-SCMiningPlanetSubcategoryOrePods), (Get-SCMiningPlanetTextOther))
+        'Оружейные насадки' = @('Оптика', 'Дульные насадки', 'Подствольное оборудование')
         (Get-SCMiningPlanetCategoryArmor) = @((Get-SCMiningPlanetSubcategorySuperHeavyArmor), (Get-SCMiningPlanetSubcategoryHeavyArmor), (Get-SCMiningPlanetSubcategoryMediumArmor), (Get-SCMiningPlanetSubcategoryLightArmor), (Get-SCMiningPlanetSubcategoryUndersuits), (Get-SCMiningPlanetTextOther))
         (Get-SCMiningPlanetCategoryWeapons) = @((Get-SCMiningPlanetSubcategoryRifles), (Get-SCMiningPlanetSubcategorySniperRifles), (Get-SCMiningPlanetSubcategorySmgs), (Get-SCMiningPlanetSubcategoryLmgs), (Get-SCMiningPlanetSubcategoryHmgs), (Get-SCMiningPlanetSubcategoryPistols), (Get-SCMiningPlanetSubcategoryShotguns), (Get-SCMiningPlanetTextOther))
     }
@@ -3429,7 +3655,7 @@ function Get-SCMiningCraftFamilyIndex {
     if ($null -eq $cacheFile) {
         $cacheDir = Get-SCMiningCacheDirectory
         $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'craft-family-index-*.json' -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '(?i)-live\.' } |
+            Where-Object { $_.Name -match '(?i)-(live|ptu)\.' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
     }
@@ -5141,7 +5367,7 @@ function Get-SCMiningCachedRefineryYields {
     }
     else {
         $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'refinery-yields-*.json' -File |
-            Where-Object { $_.Name -match '(?i)-live\.' } |
+            Where-Object { $_.Name -match '(?i)-(live|ptu)\.' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
     }
@@ -5331,12 +5557,12 @@ function Get-SCMiningCachedLocationTrade {
     }
     else {
         $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'raw-ore-buy-prices-*.json' -File |
-            Where-Object { $_.Name -match '(?i)-live\.' } |
+            Where-Object { $_.Name -match '(?i)-(live|ptu)\.' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
         if ($null -eq $cacheFile) {
             $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'location-trade-*.json' -File |
-                Where-Object { $_.Name -match '(?i)-live\.' } |
+                Where-Object { $_.Name -match '(?i)-(live|ptu)\.' } |
                 Sort-Object LastWriteTime -Descending |
                 Select-Object -First 1
         }
@@ -6281,7 +6507,9 @@ function Update-SCMiningCraftBlockMethods {
         return $basePrefix.TrimEnd()
     }
 
-    return ((Trim-SCMiningEncodedTrailingBreaks -Value $basePrefix) + '\n\n' + $ownedBlock).TrimEnd()
+    $basePrefix = Trim-SCMiningEncodedTrailingBreaks -Value $basePrefix
+    if ([string]::IsNullOrWhiteSpace($basePrefix)) { return $ownedBlock.TrimEnd() }
+    return ($basePrefix + '\n\n' + $ownedBlock).TrimEnd()
 }
 
 function Get-SCMiningFilteredDetailedCraftBlock {
@@ -6507,8 +6735,7 @@ function Write-SCMiningPlanetResourceInventoryCache {
         planets = $planets
     }
     $json = $payload | ConvertTo-Json -Depth 10
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($cachePath, $json, $encoding)
+    Write-SCAtomicCacheText -Path $cachePath -Text $json
 }
 
 function ConvertTo-SCMiningPlanetResourceInventoryCacheRecord {
@@ -6923,7 +7150,7 @@ function Read-SCMiningOwnedResourceBlockInventory {
 
     foreach ($line in $Lines) {
         $trimmed = ([string]$line).Trim()
-        if ($trimmed -eq (Get-SCMiningAsteroidBeltHeader)) {
+        if ($trimmed -eq (Get-SCMiningAsteroidBeltHeader) -or $trimmed -eq '<EM4>Ориентиры по грунтам Nyx I</EM4>') {
             break
         }
         if ([string]::IsNullOrWhiteSpace($trimmed)) {

@@ -41,3 +41,55 @@ $cleanup = [pscustomobject]@{ModuleId='mining';OptionId='locationCleanup';Key='r
 $cleanupPlan = Set-SCMiningLoreDescriptionStripOnOperations -Operations @($cleanup) -Values @{'retired_desc'='Restored navigation lore'}
 Assert-True ($cleanupPlan.Operations.Count -eq 1 -and $cleanupPlan.Operations[0].NewValue -eq 'Restored navigation lore') 'Retired-location cleanup keeps its navigation text'
 Write-Host 'Hide-lore toggle: PASS'
+
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ("sc-lore-toggle-" + [guid]::NewGuid().ToString('N'))
+$backupDir = Join-Path $work 'backups'
+$global = Join-Path $work 'global.ini'
+$statePath = Join-Path $work 'sc-mod-launcher-rusc.json'
+$encoding = [Text.UTF8Encoding]::new($false)
+$tag = '9.9.9-v1'
+New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+try {
+    [IO.File]::WriteAllText($statePath, ('{"tagName":"' + $tag + '"}'), $encoding)
+    [IO.File]::WriteAllLines($global, @(
+        ('Custom_desc=Player wording\n\n' + $craftBody),
+        ('Station_desc=Original station lore\n\n' + $refineryBody)
+    ), $encoding)
+    $snapshot = New-SCBackup -GlobalIniPath $global -BackupDirectory $backupDir -LoreHiddenKeys @('Custom_desc', 'Station_desc')
+    $metadata = Get-Content -LiteralPath ($snapshot + '.meta.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-True ($metadata.localization.tagName -eq $tag -and $metadata.loreHiddenKeys.Count -eq 2) 'The usual patch backup tracks locale identity and descriptions with hidden lore'
+
+    $starter = Join-Path $backupDir 'global.ini.fixture.starter-clean.bak'
+    [IO.File]::WriteAllLines($starter, @('Legacy_desc=Original old-description lore', 'Custom_desc=Shipped translation only'), $encoding)
+    $hash = Get-SCFileSha256 -Path $starter
+    $starterMetadata = @{kind='clean';sha256=$hash;localization=@{tagName=$tag;globalIniSha256=$hash}}
+    [IO.File]::WriteAllText(($starter + '.meta.json'), ($starterMetadata | ConvertTo-Json -Depth 4), $encoding)
+
+    [IO.File]::WriteAllLines($global, @(
+        ('Custom_desc=' + $craftBody),
+        ('Station_desc=' + $refineryBody),
+        ('Legacy_desc=\n\n' + $craftBody),
+        'PlayerEdited_desc=An existing description'
+    ), $encoding)
+    $context = Read-SCLocalizationData -GlobalIniPath $global
+    $context | Add-Member -NotePropertyName BackupDirectory -NotePropertyValue $backupDir
+    $afterHints = Copy-SCMiningValueMap -Values $context.Values
+    $afterHints['Station_desc'] = ''
+    $restore = @(New-SCMiningLoreRestoreOperations -Context $context -Values $afterHints)
+    Assert-True ($restore.Count -eq 3) 'Clearing the checkbox restores separately tracked lore and a previously hidden description from the matching clean starter'
+    Apply-SCMiningOperationsToValueMap -Values $afterHints -Operations $restore
+    Assert-True ($afterHints['Custom_desc'] -ceq ('Player wording\n\n' + $craftBody)) 'Restore custom lore and retain the generated resource hints'
+    Assert-True ($afterHints['Station_desc'] -ceq 'Original station lore') 'Restore the original text when the refinery hint is disabled in the same apply'
+    Assert-True ($afterHints['Legacy_desc'] -ceq ('Original old-description lore\n\n' + $craftBody)) 'Recover legacy hidden lore from the clean same-version backup'
+    Assert-True ($afterHints['PlayerEdited_desc'] -ceq 'An existing description') 'Keep existing text in unrelated descriptions'
+    Assert-True (@(New-SCMiningLoreRestoreOperations -Context $context -Values $afterHints).Count -eq 0) 'A repeated restore creates no new operations'
+    [IO.File]::WriteAllText($statePath, '{"tagName":"9.9.8-v1"}', $encoding)
+    Assert-True (@(New-SCMiningLoreRestoreOperations -Context $context -Values $context.Values).Count -eq 0) 'Do not restore descriptions from another locale revision'
+    Write-Host 'Lore toggle restore: PASS'
+}
+finally {
+    $target = [System.IO.Path]::GetFullPath($work)
+    $tempPath = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+    if (-not $target.StartsWith($tempPath, [System.StringComparison]::OrdinalIgnoreCase) -or (Split-Path -Leaf $target) -notlike 'sc-lore-toggle-*') { throw 'Unexpected test directory' }
+    Remove-Item -LiteralPath $target -Recurse -Force
+}

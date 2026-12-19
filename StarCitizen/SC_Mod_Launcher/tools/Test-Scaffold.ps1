@@ -236,14 +236,8 @@ $wikiExactVersion = Resolve-SCMiningWikiGameVersion -CacheKey '4.10.0-live.12519
 Assert-True ([string]$wikiExactVersion.Code -eq '4.10.0-LIVE.12519617' -and [string]$wikiExactVersion.Match -eq 'exact') 'Wiki version resolver should prefer an exact SCMDB build match.'
 $wikiCompatibleVersion = Resolve-SCMiningWikiGameVersion -CacheKey '4.10.0-live.12568521' -Versions $wikiVersionFixture
 Assert-True ([string]$wikiCompatibleVersion.Code -eq '4.10.0-LIVE.12519617' -and [string]$wikiCompatibleVersion.Match -eq 'compatible') 'Wiki version resolver should select the newest LIVE build from the same patch branch.'
-$wikiMissingBranchFailed = $false
-try {
-    [void](Resolve-SCMiningWikiGameVersion -CacheKey '4.11.0-live.12600000' -Versions $wikiVersionFixture)
-}
-catch {
-    $wikiMissingBranchFailed = $true
-}
-Assert-True $wikiMissingBranchFailed 'Wiki version resolver should reject fallback across patch branches.'
+$wikiOlderPatch = Resolve-SCMiningWikiGameVersion -CacheKey '4.11.0-live.12600000' -Versions $wikiVersionFixture
+Assert-True ($wikiOlderPatch.Code -eq '4.10.0-LIVE.12519617' -and $wikiOlderPatch.Match -eq 'compatible') 'Wiki should use the nearest published patch when the requested patch is missing.'
 
 $hashProbePath = Join-Path ([System.IO.Path]::GetTempPath()) ("sc-hash-probe-" + [guid]::NewGuid().ToString('N') + '.bin')
 [System.IO.File]::WriteAllBytes($hashProbePath, [byte[]](0x61, 0x62, 0x63))

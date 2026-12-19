@@ -7,7 +7,7 @@
     [switch]$DryRun,
     [switch]$StagingApply,
     [switch]$ApplyLive,
-    [string]$LauncherVersion = '2.1.12'
+    [string]$LauncherVersion = '2.1.13'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +22,7 @@ $script:SourceCheckTimeoutSec = 15
 $ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CoreScript = Join-Path $ScriptRoot 'shared\SC_Localization_Core.ps1'
 . $CoreScript
+. (Join-Path $ScriptRoot 'modules\scmdb\SC_Crafting_Catalog.ps1')
 
 $script:Modules = @(Import-SCModManifests -ModulesRoot (Join-Path $ScriptRoot 'modules'))
 
@@ -241,33 +242,29 @@ function Get-SCScmdbCachePath {
     return (Join-Path (Get-SCScmdbCacheDirectory) ("scmdb-{0}.json" -f (Get-SCSafeCacheKey -CacheKey $Version)))
 }
 
-function Test-SCScmdbLiveVersion {
-    param($Version)
+function Get-SCRequestedGamePatch {
+    param([string]$GamePath)
 
-    return ([string]$Version.version -match '(?i)-live\.' -or [string]$Version.file -match '(?i)-live\.')
-}
+    if ([string]::IsNullOrWhiteSpace($GamePath)) { return $null }
+    $manifestPath = Join-Path $GamePath 'build_manifest.id'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return $null }
 
-function Select-SCScmdbLiveVersion {
-    param($Versions)
-
-    return @($Versions | Where-Object { Test-SCScmdbLiveVersion -Version $_ }) | Select-Object -First 1
+    try {
+        $manifest = Get-Content -LiteralPath $manifestPath -Encoding UTF8 -Raw | ConvertFrom-Json
+        if ([string]$manifest.Data.Branch -match '(?<patch>\d+\.\d+\.\d+)(?:\D|$)') {
+            return [version]$Matches['patch']
+        }
+    }
+    catch {
+        # Existing staging and older clients may have no build manifest.
+    }
+    return $null
 }
 
 function Get-SCLatestScmdbCachePath {
-    $cacheDir = Get-SCScmdbCacheDirectory
-    if (-not (Test-Path -LiteralPath $cacheDir -PathType Container)) {
-        return $null
-    }
-
-    $latest = Get-ChildItem -LiteralPath $cacheDir -Filter 'scmdb-*.json' -File |
-        Where-Object { $_.Name -notlike '*.meta.json' -and $_.Name -match '(?i)-live\.' } |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
-    if ($null -eq $latest) {
-        return $null
-    }
-
-    return [string]$latest.FullName
+    $file = Get-SCActiveScmdbCacheFile -CacheDirectory (Get-SCScmdbCacheDirectory)
+    if ($null -ne $file) { return [string]$file.FullName }
+    return $null
 }
 
 function Read-SCScmdbCache {
@@ -310,7 +307,7 @@ function Write-SCScmdbCache {
         data = $Data
     }
     $json = $payload | ConvertTo-Json -Depth 100
-    [System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))
+    Write-SCAtomicCacheText -Path $path -Text $json
     Write-SCCacheTimestampMetadata -Path $path
     return $path
 }
@@ -702,8 +699,7 @@ function Write-SCJsonCacheFile {
     }
 
     $json = $Payload | ConvertTo-Json -Depth $Depth
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($Path, $json, $encoding)
+    Write-SCAtomicCacheText -Path $Path -Text $json
 }
 
 function Write-SCMiningRefineryYieldFallbackCache {
@@ -779,12 +775,12 @@ function Write-ConsoleRemoteSourceSummary {
     $version = $null
     $versions = Get-SCRemoteJson -Name 'SCMDB index' -Uri 'https://scmdb.net/data/game-versions.json' -Headers $headers -TimeoutSec $script:SourceCheckTimeoutSec
     if ($versions -and @($versions).Count -gt 0) {
-        $version = Select-SCScmdbLiveVersion -Versions $versions
+        $version = Get-SCOrderedDataVersions -Entries @($versions) -TargetPatch (Get-SCRequestedGamePatch -GamePath $LivePath) | Select-Object -First 1
         if (-not [string]::IsNullOrWhiteSpace([string]$version.file)) {
             [void](Test-SCRemoteFileAvailable -Name 'SCMDB data' -Uri ("https://scmdb.net/data/{0}" -f $version.file) -Headers $headers -TimeoutSec $script:SourceCheckTimeoutSec)
         }
         else {
-            Write-Host 'Source SCMDB data: FAIL; SCMDB index did not include LIVE data file.'
+            Write-Host 'Source SCMDB data: FAIL; SCMDB index did not include a compatible data file.'
         }
     }
     else {
@@ -870,7 +866,7 @@ function Test-SCWikiItemPassportSource {
         }
 
         $versions = Get-SCMiningWikiGameVersions -Headers $Headers
-        $wikiVersion = Resolve-SCMiningWikiGameVersion -CacheKey $CacheKey -Versions $versions
+        $wikiVersion = Resolve-SCMiningWikiGameVersion -CacheKey $CacheKey -Versions $versions -TargetPatch (Get-SCRequestedGamePatch -GamePath $LivePath)
         $result = Invoke-SCMiningWikiItemPage -Type 'WeaponGun' -Page 1 -WikiVersion ([string]$wikiVersion.Code) -Headers $Headers
         if ($null -eq $result) {
             return $false
@@ -957,45 +953,52 @@ function Write-ConsoleWarmCacheSummary {
         throw 'SCMDB version index returned no data.'
     }
 
-    $version = Select-SCScmdbLiveVersion -Versions $versions
+    $targetPatch = Get-SCRequestedGamePatch -GamePath $LivePath
+    $headers['Referer'] = 'https://scmdb.net/'
+    $version = $null
+    foreach ($candidate in @(Get-SCOrderedDataVersions -Entries @($versions) -TargetPatch $targetPatch)) {
+        $key = [string]$candidate.version
+        if ([string]$candidate.file -ne "merged-$key.json") {
+            continue
+        }
+
+        try {
+            $scmdbData = Invoke-SCCraftingRemoteJson -Uri "https://scmdb.net/data/$($candidate.file)" -Headers $headers
+            $blueprintData = Invoke-SCCraftingRemoteJson -Uri "https://scmdb.net/data/crafting_blueprints-$key.json" -Headers $headers
+            $itemData = Invoke-SCCraftingRemoteJson -Uri "https://scmdb.net/data/crafting_items-$key.json" -Headers $headers
+            $miningData = Invoke-SCCraftingRemoteJson -Uri "https://scmdb.net/data/mining_data-$key.json" -Headers $headers
+            if ($scmdbData.version -ne $key -or -not $scmdbData.contracts -or
+                $miningData.version -ne $key -or -not $miningData.locations) {
+                throw 'SCMDB returned incomplete data or mismatched builds.'
+            }
+            Assert-SCCraftingSourceData -CacheKey $key -BlueprintData $blueprintData -ItemData $itemData
+            $version = $candidate
+            break
+        }
+        catch {
+            Write-Host "Source SCMDB $($key): unavailable; $($_.Exception.Message)"
+        }
+    }
     if ($null -eq $version) {
-        throw 'SCMDB version index returned no LIVE version.'
+        throw 'SCMDB has no complete version for this cache warmup.'
     }
 
     Write-Host "SCMDB version: $($version.version)"
-    $scmdbData = $null
-    if (-not [string]::IsNullOrWhiteSpace([string]$version.file)) {
-        $scmdbData = Get-SCRemoteJson -Name 'SCMDB data' -Uri ("https://scmdb.net/data/{0}" -f $version.file) -Headers $headers
-    }
-    if ($null -eq $scmdbData) {
-        throw 'SCMDB data returned no data.'
-    }
+    Write-Host 'Source SCMDB data: OK'
     . (Get-SCMiningModuleScriptPath)
-    # Commit the complete recipe+identity pair before activating a new mission build.
-    $cachePath = Update-SCCraftingCatalog -CacheKey ([string]$version.version) -Headers $headers
-    $blueprints = @(Get-SCCraftingRecipes -CacheKey ([string]$version.version))
-
-    $miningDataUri = "https://scmdb.net/data/mining_data-$($version.version).json"
-    $miningData = Get-SCRemoteJson -Name 'SCMDB mining data' -Uri $miningDataUri -Headers $headers
-    if ($null -eq $miningData -or $null -eq $miningData.locations -or @($miningData.locations).Count -eq 0) {
-        throw 'SCMDB mining data returned no locations.'
-    }
-    $miningDataPath = Get-SCMiningMiningDataCachePath -CacheKey ([string]$version.version)
-    $miningDataDir = Split-Path -Parent $miningDataPath
-    if (-not (Test-Path -LiteralPath $miningDataDir -PathType Container)) {
-        New-Item -ItemType Directory -Force -Path $miningDataDir | Out-Null
-    }
-    $miningDataJson = $miningData | ConvertTo-Json -Depth 80
-    [System.IO.File]::WriteAllText($miningDataPath, $miningDataJson, [System.Text.UTF8Encoding]::new($false))
+    $cachePath = Write-SCCraftingCatalog -CacheKey $key -BlueprintData $blueprintData -ItemData $itemData
+    Write-Host 'Source SCMDB crafting catalogs: OK; exact build'
+    $blueprints = @(Get-SCCraftingRecipes -CacheKey $key)
+    $miningDataPath = Get-SCMiningMiningDataCachePath -CacheKey $key
+    Write-SCJsonCacheFile -Path $miningDataPath -Payload $miningData -Depth 80
+    Write-Host 'Source SCMDB mining data: OK'
     Write-Host "SCMDB mining locations: $(@($miningData.locations).Count)"
     Write-SCRefreshedCacheLine -Name 'mining data' -Path $miningDataPath
 
-    $scmdbCachePath = Write-SCScmdbCache -Version $version -Data $scmdbData
-    Write-SCRefreshedCacheLine -Name 'scmdb data' -Path $scmdbCachePath
     Write-Host "SCMDB blueprints: $($blueprints.Count)"
     Write-SCCraftingCatalogDiagnostics -Diagnostics (Get-SCCraftingCatalogDiagnostics -Catalog (Read-SCCraftingCatalog -CacheKey ([string]$version.version)))
     Write-SCRefreshedCacheLine -Name 'mining blueprints' -Path $cachePath
-    $familyIndexPath = Write-SCMiningCraftFamilyIndexCache -CacheKey ([string]$version.version) -Blueprints @($blueprints)
+    $familyIndexPath = Write-SCMiningCraftFamilyIndexCache -CacheKey ([string]$version.version) -Blueprints @($blueprints) -MissionData $scmdbData
     Write-SCRefreshedCacheLine -Name 'mining recipe families' -Path $familyIndexPath
     Write-SCRefreshedCacheLine -Name 'quest items' -Path $cachePath
 
@@ -1037,7 +1040,7 @@ function Write-ConsoleWarmCacheSummary {
 
     $itemPassportPath = Get-SCMiningItemPassportCachePath -CacheKey ([string]$version.version)
     try {
-        $itemPassportPath = Write-SCMiningItemPassportCache -CacheKey ([string]$version.version) -Headers $headers
+        $itemPassportPath = Write-SCMiningItemPassportCache -CacheKey ([string]$version.version) -Headers $headers -TargetPatch $targetPatch
         $itemPassportCache = Get-Content -LiteralPath $itemPassportPath -Encoding UTF8 -Raw | ConvertFrom-Json
         $wikiMatch = if ([string]$itemPassportCache.versionMatch -eq 'compatible') {
             "compatible $($itemPassportCache.gameVersion) for $($itemPassportCache.requestedGameVersion)"
@@ -1059,6 +1062,11 @@ function Write-ConsoleWarmCacheSummary {
 
         Write-SCFallbackCacheLine -Name 'mining item passports' -Path $fallbackPath -Reason 'source unavailable'
     }
+
+    # Publish the chosen build only after all of its dependent files are usable.
+    $scmdbCachePath = Write-SCScmdbCache -Version $version -Data $scmdbData
+    Write-SCJsonCacheFile -Path (Join-Path (Get-SCScmdbCacheDirectory) 'active-build.json') -Payload ([pscustomobject]@{ cacheKey = $key })
+    Write-SCRefreshedCacheLine -Name 'scmdb data' -Path $scmdbCachePath
 }
 
 function Write-ConsoleUsage {

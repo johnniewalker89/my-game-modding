@@ -45,8 +45,8 @@ $bad = $source.itemData | ConvertTo-Json -Depth 80 | ConvertFrom-Json
 $bad.items = @($bad.items | Select-Object -Skip 1)
 Assert-Rejected { Write-SCCraftingCatalog -CacheKey $version -BlueprintData $source.blueprintData -ItemData $bad } 'Partial item downloads must be rejected.'
 $bad = $source.blueprintData | ConvertTo-Json -Depth 80 | ConvertFrom-Json
-$bad.blueprints[0].tiers[0].slots[0].options = @($bad.blueprints[0].tiers[0].slots[0].options[0], $bad.blueprints[0].tiers[0].slots[0].options[0])
-Assert-Rejected { Write-SCCraftingCatalog -CacheKey $version -BlueprintData $bad -ItemData $source.itemData } 'Alternatives must not silently become mandatory combined ingredients.'
+$bad.blueprints[0].tiers[0].slots[0].options = @()
+Assert-Rejected { Write-SCCraftingCatalog -CacheKey $version -BlueprintData $bad -ItemData $source.itemData } 'An empty ingredient slot must be rejected.'
 Assert-True ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -eq $hash) 'Rejected sources must preserve the exact previous cache.'
 function Invoke-SCCraftingRemoteJson { param([string]$Uri, [hashtable]$Headers); if ($Uri -match 'crafting_blueprints-') { return $source.blueprintData }; throw 'Simulated second download interruption' }
 $fallback = Update-SCCraftingCatalog -CacheKey $version -Headers @{}

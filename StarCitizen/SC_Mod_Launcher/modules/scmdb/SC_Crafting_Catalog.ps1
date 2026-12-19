@@ -1,8 +1,89 @@
 ﻿# Shared, version-pinned recipe and item identity catalog. Item passports remain Wiki-owned.
 
+
+function Get-SCCacheBuildParts {
+    param([string]$Version)
+
+    if ($Version -notmatch '^(?<patch>\d+\.\d+\.\d+)-(?<channel>live|ptu)\.(?<build>\d+)$') {
+        return $null
+    }
+
+    return [pscustomobject]@{
+        Patch = [version]$Matches['patch']
+        IsLive = $Matches['channel'] -eq 'live'
+        Build = [long]$Matches['build']
+    }
+}
+
+function Get-SCOrderedDataVersions {
+    param(
+        [object[]]$Entries,
+        [string]$VersionProperty = 'version',
+        [version]$TargetPatch
+    )
+
+    $ranked = foreach ($entry in $Entries) {
+        $parts = Get-SCCacheBuildParts -Version ([string]$entry.$VersionProperty)
+        if ($null -ne $parts -and ($null -eq $TargetPatch -or $parts.Patch -le $TargetPatch)) {
+            [pscustomobject]@{ Entry = $entry; Patch = $parts.Patch; IsLive = $parts.IsLive; Build = $parts.Build }
+        }
+    }
+
+    $ranked | Sort-Object -Property Patch, IsLive, Build -Descending | ForEach-Object { $_.Entry }
+}
+
+function Get-SCActiveScmdbCacheFile {
+    param([string]$CacheDirectory)
+
+    if (-not (Test-Path -LiteralPath $CacheDirectory -PathType Container)) {
+        return $null
+    }
+
+    $selection = Join-Path $CacheDirectory 'active-build.json'
+    if (Test-Path -LiteralPath $selection -PathType Leaf) {
+        try {
+            $active = Get-Content -LiteralPath $selection -Encoding UTF8 -Raw | ConvertFrom-Json
+            if (Get-SCCacheBuildParts -Version ([string]$active.cacheKey)) {
+                $activeFile = Join-Path $CacheDirectory "scmdb-$($active.cacheKey).json"
+                if (Test-Path -LiteralPath $activeFile -PathType Leaf) {
+                    return (Get-Item -LiteralPath $activeFile)
+                }
+            }
+        }
+        catch {
+            # Legacy or interrupted installations can still read their published caches.
+        }
+    }
+
+    return Get-ChildItem -LiteralPath $CacheDirectory -Filter 'scmdb-*.json' -File |
+        Where-Object { $_.BaseName -match '^scmdb-\d+\.\d+\.\d+-(live|ptu)\.\d+$' } |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+}
+
+function Write-SCAtomicCacheText {
+    param([string]$Path, [string]$Text)
+
+    $temporary = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [System.IO.File]::WriteAllText($temporary, $Text, [System.Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            [System.IO.File]::Replace($temporary, $Path, [System.Management.Automation.Language.NullString]::Value)
+        }
+        else {
+            [System.IO.File]::Move($temporary, $Path)
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporary -PathType Leaf) {
+            Remove-Item -LiteralPath $temporary -Force
+        }
+    }
+}
+
 function Get-SCCraftingCatalogCachePath {
     param([Parameter(Mandatory = $true)][string]$CacheKey)
-    if ($CacheKey -notmatch '^\d+\.\d+\.\d+-live\.\d+$') { throw 'Invalid SCMDB crafting build.' }
+    if (-not (Get-SCCacheBuildParts -Version $CacheKey)) { throw 'Invalid SCMDB crafting build.' }
     return (Join-Path $PSScriptRoot "cache\crafting-catalog-$CacheKey.json")
 }
 
@@ -24,6 +105,40 @@ function Get-SCCraftingItemTypeLabel {
     $type = [string]$Item.attachType
     if ($types.ContainsKey($type)) { return $types[$type] }
     return 'Unknown'
+}
+
+function Get-SCWeaponAttachmentSubcategory {
+    param([string]$Slot)
+
+    switch ($Slot) {
+        'IronSight' { return 'Оптика' }
+        'Barrel' { return 'Дульные насадки' }
+        'BottomAttachment' { return 'Подствольное оборудование' }
+        default { return $null }
+    }
+}
+
+function Format-SCCraftingIngredient {
+    param([string]$Name, [decimal]$Quantity, [string]$Kind)
+
+    $amount = $Quantity.ToString('0.###', [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($Kind -eq 'resource') { return "$Name $amount SCU" }
+    return "$Name ×$amount"
+}
+
+function Get-SCCraftingIngredientHints {
+    param($Recipe)
+
+    foreach ($ingredient in @($Recipe.ingredients | Where-Object { $null -ne $_ })) {
+        Format-SCCraftingIngredient -Name ([string]$ingredient.name) -Quantity ([decimal]$ingredient.quantity) -Kind ([string]$ingredient.kind)
+    }
+    foreach ($slot in @($Recipe.alternative_ingredients | Where-Object { $null -ne $_ })) {
+        $choices = foreach ($option in @($slot.options)) {
+            $name = if ($option.type -eq 'resource') { [string]$option.resourceName } else { [string]$option.itemName }
+            Format-SCCraftingIngredient -Name $name -Quantity ([decimal]$option.quantity) -Kind ([string]$option.type)
+        }
+        '(' + ($choices -join ' или ') + ')'
+    }
 }
 
 function Get-SCCraftingNameAliases {
@@ -133,6 +248,8 @@ function ConvertTo-SCCraftingRecipes {
         # SCMDB's resolved product names point to other Antium parts for these records.
         if ($nameAliases.ContainsKey([string]$record.guid)) { $name = $nameAliases[[string]$record.guid] }
         $type = Get-SCCraftingItemTypeLabel -Item $item
+        if ($class -match '^Mining_Gadget_') { $type = 'Mining Gadget' }
+        if ($class -eq 'grin_tractor_01') { $type = 'Tractor Beam' }
         # Unresolved products retain their declared blueprint type without inventing item stats.
         if ($type -eq 'Unknown') {
             $declared = @{ cooler = 'Cooler'; radar = 'Radar'; shield = 'Shield'; powerplant = 'Power Plant'; quantumdrive = 'Quantum Drive' }
@@ -140,8 +257,13 @@ function ConvertTo-SCCraftingRecipes {
         }
         $ingredients = @{}
         $ingredientOrder = New-Object System.Collections.Generic.List[string]
+        $alternativeIngredients = New-Object System.Collections.Generic.List[object]
         $tiers = @($record.tiers)
         foreach ($slot in @($tiers[0].slots)) {
+            if (@($slot.options).Count -gt 1) {
+                $alternativeIngredients.Add($slot)
+                continue
+            }
             foreach ($option in @($slot.options)) {
                 $ingredientName = if ($option.type -eq 'resource') { [string]$option.resourceName } else { [string]$option.itemName }
                 $key = [string]$option.type + '|' + $ingredientName
@@ -155,9 +277,12 @@ function ConvertTo-SCCraftingRecipes {
         }
         [pscustomobject]@{
             uuid = [string]$record.guid; key = [string]$record.tag
+
             output_class = $class; output_name = $name; productEntityClass = [string]$record.productEntityClass
+            is_consumable = [string]$record.type -eq 'ammo'
             output = [pscustomobject]@{ class = $class; name = $name; type = $type; type_label = $type; size = $item.size; grade = $item.grade; componentClass = $item.componentClass; attachSubType = $item.attachSubType; weaponSubtype = [string]$record.subtype }
             ingredients = @($ingredientOrder | ForEach-Object { $ingredients[$_] })
+            alternative_ingredients = @($alternativeIngredients.ToArray())
             craft_time_seconds = $tiers[0].craftTimeSeconds; game_version = [string]$BlueprintData.version
             source = 'SCMDB'; tiers = @($tiers)
         }
@@ -176,11 +301,10 @@ function Assert-SCCraftingSourceData {
         $seen[[string]$record.guid] = $true
         $tiers = @($record.tiers)
         if ($tiers.Count -ne 1) { throw 'SCMDB recipe tiers need an updated hint adapter.' }
-        # Current hints flatten the first tier. Reject unsupported choices instead of displaying all alternatives as mandatory ingredients.
         foreach ($tier in $tiers) {
             if ($null -eq $tier.craftTimeSeconds -or [decimal]$tier.craftTimeSeconds -lt 0 -or @($tier.slots).Count -lt 1) { throw 'SCMDB blueprint tier is invalid.' }
             foreach ($slot in @($tier.slots)) {
-                if (@($slot.options).Count -ne 1) { throw 'SCMDB recipe alternatives need an updated hint adapter.' }
+                if (@($slot.options | Where-Object { $null -ne $_ }).Count -lt 1) { throw 'SCMDB recipe slot has no ingredient options.' }
                 foreach ($option in @($slot.options)) {
                     $name = if ($option.type -eq 'resource') { [string]$option.resourceName } else { [string]$option.itemName }
                     if ($option.type -notin @('resource', 'item') -or [string]::IsNullOrWhiteSpace($name) -or $null -eq $option.quantity -or [decimal]$option.quantity -le 0 -or $null -eq $option.minQuality) { throw 'SCMDB recipe ingredient is invalid.' }
@@ -218,13 +342,7 @@ function Write-SCCraftingCatalog {
     $path = Get-SCCraftingCatalogCachePath -CacheKey $CacheKey
     $directory = Split-Path -Parent $path
     New-Item -ItemType Directory -Force -Path $directory | Out-Null
-    $temp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
-    try {
-        [System.IO.File]::WriteAllText($temp, ($payload | ConvertTo-Json -Depth 80), [System.Text.UTF8Encoding]::new($false))
-        if (Test-Path -LiteralPath $path -PathType Leaf) { [System.IO.File]::Replace($temp, $path, [System.Management.Automation.Language.NullString]::Value) }
-        else { [System.IO.File]::Move($temp, $path) }
-    }
-    finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }
+    Write-SCAtomicCacheText -Path $path -Text ($payload | ConvertTo-Json -Depth 80)
     return $path
 }
 

@@ -1,12 +1,17 @@
 ﻿param(
-    [Parameter(Mandatory = $true)][string]$PackagePath
+    [Parameter(Mandatory = $true)][string]$PackagePath,
+    [string]$ReleaseCacheBuild = '5.0.0-live.13468618',
+    [string]$ReleaseRuScTag = '5.0.0-v145',
+    [string]$StarterFileName = 'global.ini.20261219-5.0.0-v145.starter-clean.bak',
+    [string]$ExpectedVersion = '2.1.13',
+    [int]$ExpectedBlueprintCount = 1721
 )
 
 $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Installer = Join-Path $ScriptDir 'Install-ScModLauncherUpdate.ps1'
-$ReleaseCacheBuild = '4.10.3-live.13165946'
+$requestedGameVersion = $ReleaseCacheBuild -replace '-live\.', '-LIVE.' -replace '-ptu\.', '-PTU.'
 
 function Assert-True {
     param(
@@ -83,11 +88,11 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $target 'SOURCE.md') -PathType Leaf) 'Corresponding source notice should be installed.'
     Assert-True (Test-Path -LiteralPath (Join-Path $target 'backups\global.ini.keep.bak') -PathType Leaf) 'User backups should be preserved.'
     Assert-True (Test-Path -LiteralPath (Join-Path $target 'config\launcher-state.json') -PathType Leaf) 'Launcher local state should be preserved.'
-    Assert-True (Test-Path -LiteralPath (Join-Path $target 'backups\global.ini.20261115-180404.starter-clean.bak') -PathType Leaf) 'Starter clean backup should be installed.'
-    Assert-True (Test-Path -LiteralPath (Join-Path $target 'backups\global.ini.20261115-180404.starter-clean.bak.meta.json') -PathType Leaf) 'Starter clean backup metadata should be installed.'
-    $starter = Join-Path $target 'backups\global.ini.20261115-180404.starter-clean.bak'
+    $starter = Join-Path $target "backups\$StarterFileName"
+    Assert-True (Test-Path -LiteralPath $starter -PathType Leaf) 'Starter clean backup should be installed.'
+    Assert-True (Test-Path -LiteralPath ($starter + '.meta.json') -PathType Leaf) 'Starter clean backup metadata should be installed.'
     $starterMeta = Get-Content -LiteralPath ($starter + '.meta.json') -Encoding UTF8 -Raw | ConvertFrom-Json
-    Assert-True ((Get-FileHash -LiteralPath $starter -Algorithm SHA256).Hash -eq $starterMeta.sha256 -and $starterMeta.localization.globalIniSha256 -eq $starterMeta.sha256 -and $starterMeta.kind -eq 'clean' -and $starterMeta.localization.tagName -eq '4.10.3-v136' -and $starterMeta.baseline.launcherVersion -eq '2.1.12') 'Starter backup is verified clean RuSC v136 with the 2.1.12 baseline.'
+    Assert-True ((Get-FileHash -LiteralPath $starter -Algorithm SHA256).Hash -eq $starterMeta.sha256 -and $starterMeta.localization.globalIniSha256 -eq $starterMeta.sha256 -and $starterMeta.kind -eq 'clean' -and $starterMeta.localization.tagName -eq $ReleaseRuScTag -and $starterMeta.baseline.launcherVersion -eq $ExpectedVersion) 'Starter backup is verified against the expected RuSC and launcher baseline.'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'modules\mining\cache\wiki.keep.json') -PathType Leaf)) 'Old mining cache should be replaced by release cache.'
     Assert-True (Test-Path -LiteralPath (Join-Path $target "modules\scmdb\cache\crafting-catalog-$ReleaseCacheBuild.json") -PathType Leaf) 'Seed mining blueprints cache should be installed.'
     Assert-True (Test-Path -LiteralPath (Join-Path $target "modules\mining\cache\craft-family-index-$ReleaseCacheBuild.json") -PathType Leaf) 'Seed mining recipe family cache should be installed.'
@@ -96,14 +101,16 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $target "modules\mining\cache\raw-ore-buy-prices-$ReleaseCacheBuild.json") -PathType Leaf) 'Seed raw ore buy cache should be installed.'
     Assert-True (Test-Path -LiteralPath (Join-Path $target "modules\mining\cache\wiki-item-passports-$ReleaseCacheBuild.json") -PathType Leaf) 'Seed item passport cache should be installed.'
     $passport = Get-Content -LiteralPath (Join-Path $target "modules\mining\cache\wiki-item-passports-$ReleaseCacheBuild.json") -Encoding UTF8 -Raw | ConvertFrom-Json
-    Assert-True ($passport.cacheKey -eq $ReleaseCacheBuild -and $passport.requestedGameVersion -eq '4.10.3-LIVE.13165946' -and @($passport.records).Count -gt 0 -and ($passport.versionMatch -in @('exact','compatible','offline-fallback'))) 'Package installs complete Wiki passports with explicit requested/actual build metadata.'
+    Assert-True ($passport.cacheKey -eq $ReleaseCacheBuild -and $passport.requestedGameVersion -eq $requestedGameVersion -and @($passport.records).Count -gt 0 -and ($passport.versionMatch -in @('exact','compatible','offline-fallback'))) 'Package installs complete Wiki passports with explicit requested/actual build metadata.'
     if ($passport.versionMatch -eq 'offline-fallback') {
         Assert-True (-not [string]::IsNullOrWhiteSpace([string]$passport.fallbackFromCacheKey) -and -not [string]::IsNullOrWhiteSpace([string]$passport.createdAt)) 'Wiki fallback retains its original source identity and age.'
     }
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'modules\quest\engine\cache\wiki-items-cache.old.json') -PathType Leaf)) 'Old quest cache leftovers should be removed.'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'modules\quest\engine\cache\wiki-items-cache.json') -PathType Leaf)) 'Obsolete Wiki enrichment cache is replaced by the shared SCMDB catalog.'
+    $active = Get-Content -LiteralPath (Join-Path $target 'modules\scmdb\cache\active-build.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+    Assert-True ($active.cacheKey -eq $ReleaseCacheBuild) 'Installed active build should point to the release cache.'
     $crafting = Get-Content -LiteralPath (Join-Path $target "modules\scmdb\cache\crafting-catalog-$ReleaseCacheBuild.json") -Encoding UTF8 -Raw | ConvertFrom-Json
-    Assert-True ($crafting.cacheKey -eq $ReleaseCacheBuild -and $crafting.source -eq 'SCMDB' -and @($crafting.blueprintData.blueprints).Count -eq 1634) 'Installed crafting catalog has the expected source, build and complete recipes.'
+    Assert-True ($crafting.cacheKey -eq $ReleaseCacheBuild -and $crafting.source -eq 'SCMDB' -and @($crafting.blueprintData.blueprints).Count -eq $ExpectedBlueprintCount) 'Installed crafting catalog has the expected source, build and complete recipes.'
     Assert-True (Test-Path -LiteralPath (Join-Path $target 'updates\backups\launcher-before-update-old\keep.txt') -PathType Leaf) 'Update backups should be preserved.'
     Assert-True ((Get-ChildItem -LiteralPath (Join-Path $target 'updates\backups') -Directory | Measure-Object).Count -ge 2) 'Installer should create a before-update backup.'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'SC_Mod_Launcher.bat'))) 'Old root launcher bat should be removed.'

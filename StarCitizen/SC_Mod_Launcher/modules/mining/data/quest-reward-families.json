@@ -20,5 +20,23 @@
     "blueprintRecords": [
       "d5e951bf-f079-4dfb-9b95-39676059fdf1"
     ]
+  },
+  {
+    "category": "Материалы/особое",
+    "subcategory": "Заказы Wikelo",
+    "familyKey": "record:8bdcdcfb-105f-40f6-9807-4609be3e31b9",
+    "label": "Metamaterial Test #173",
+    "blueprintRecords": [
+      "8bdcdcfb-105f-40f6-9807-4609be3e31b9"
+    ]
+  },
+  {
+    "category": "Материалы/особое",
+    "subcategory": "Заказы Wikelo",
+    "familyKey": "record:b4b94507-305b-4884-81dd-e3813b24c5e7",
+    "label": "Metamaterial Test #188",
+    "blueprintRecords": [
+      "b4b94507-305b-4884-81dd-e3813b24c5e7"
+    ]
   }
 ]

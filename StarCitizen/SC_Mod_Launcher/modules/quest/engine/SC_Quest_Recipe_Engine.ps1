@@ -67,6 +67,8 @@ $CategoryOrder = @(
     'Горное оборудование',
     'Броня/одежда',
     'Оружие',
+    'Оружейные насадки',
+    'Материалы/особое',
     'Снаряжение/расходники',
     'Не распознано'
 )
@@ -260,7 +262,7 @@ function Remove-ReputationDescriptionBlock {
     param([AllowEmptyString()][string]$Value)
 
     $clean = [string]$Value
-    $reputationHeaderPattern = '<EM\d>Репутация(?: по [^<]+|\s*\([^<]+\))?</EM\d>:'
+    $reputationHeaderPattern = '<EM\d>(?:Репутация(?: по [^<]+|\s*\([^<]+\))?|Частичная выплата(?: по вариантам)?)</EM\d>:'
     $clean = [regex]::Replace($clean, "^(?:$reputationHeaderPattern\s*.*?\\n\\n)+", '')
     $clean = [regex]::Replace($clean, "^$reputationHeaderPattern\s*.*$", '')
     return $clean
@@ -655,17 +657,31 @@ function Get-ContractReputationRewardEntries {
         return @()
     }
 
+    $rewards = @(ConvertTo-Array $pools[$index])
+    $recipients = @($rewards | Where-Object { $_.factionGuid -and $_.amount -gt 0 } | Select-Object -ExpandProperty factionGuid -Unique)
     $entries = New-Object System.Collections.Generic.List[object]
     $seen = @{}
-    foreach ($reward in @(ConvertTo-Array $pools[$index])) {
+    foreach ($reward in $rewards) {
         $amount = 0
         if ($null -eq $reward.amount -or -not [int]::TryParse([string]$reward.amount, [ref]$amount) -or $amount -le 0) {
             continue
         }
 
         $scopeGuid = [string]$reward.scopeGuid
+        $factionGuid = [string]$reward.factionGuid
         $scopeLabel = ConvertTo-ReputationScopeLabel -Data $Data -ScopeGuid $scopeGuid -LocalizationMap $LocalizationMap
-        $key = "$amount|$scopeLabel"
+        if ($recipients.Count -gt 1 -and $factionGuid) {
+            $faction = Get-PropertyValue -Object $Data.factions -Name $factionGuid
+            if ($null -ne $faction) {
+                $nameKey = ([string]$faction.nameKey).TrimStart('@')
+                $factionName = [string]$faction.name
+                if ($LocalizationMap -and $nameKey -and $LocalizationMap[$nameKey]) {
+                    $factionName = ([string]$LocalizationMap[$nameKey]).Trim()
+                }
+                if ($factionName) { $scopeLabel = "$factionName ($scopeLabel)" }
+            }
+        }
+        $key = "$factionGuid|$scopeGuid|$amount"
         if ($seen.ContainsKey($key)) {
             continue
         }
@@ -981,7 +997,7 @@ function Remove-ReputationRankThreshold {
     param([AllowEmptyString()][string]$Value)
 
     $amountPattern = '\d+(?:\.\d+)?[KM]?'
-    $rankPattern = "(?:<EM\d>)?\[$amountPattern(?:\s*-\s*$amountPattern|\+)\](?:</EM\d>)?"
+    $rankPattern = "(?:<EM\d>)?\[(?:(?:Фракция|Гильдия) )?$amountPattern(?:\s*-\s*$amountPattern|\+)\](?:</EM\d>)?"
     return [regex]::Replace([string]$Value, "^\s*(?:$rankPattern\s*)+", '')
 }
 
@@ -989,7 +1005,8 @@ function Set-ReputationRankThreshold {
     param(
         [AllowEmptyString()][string]$Value,
         [int]$Min,
-        [object]$Max
+        [object]$Max,
+        [string]$Scope
     )
 
     $clean = Remove-ReputationRankThreshold -Value $Value
@@ -997,12 +1014,38 @@ function Set-ReputationRankThreshold {
         return $clean
     }
 
+    $prefix = if ($Scope) { "$Scope " } else { '' }
+    $minText = if ($Scope) { [string]$Min } else { Format-ReputationRankAmount -Amount $Min }
     $maxValue = 0
     if ($null -ne $Max -and [int]::TryParse([string]$Max, [ref]$maxValue) -and $maxValue -ge $Min) {
-        return "[$(Format-ReputationRankAmount -Amount $Min)-$(Format-ReputationRankAmount -Amount $maxValue)] $clean"
+        $maxText = if ($Scope) { [string]$maxValue } else { Format-ReputationRankAmount -Amount $maxValue }
+        return "[$prefix$minText-$maxText] $clean"
     }
 
-    return "[$(Format-ReputationRankAmount -Amount $Min)+] $clean"
+    return "[$prefix$minText+] $clean"
+}
+
+function Get-SharedContractorRankPrefixes {
+    param($Data)
+
+    $prefixes = @{}
+    if ($NoReputationIntel -or $null -eq $Data.scopes) { return $prefixes }
+    $labels = [ordered]@{ FactionReputation = 'Фракция'; Guild = 'Гильдия' }
+    foreach ($scopeName in $labels.Keys) {
+        foreach ($property in $Data.scopes.PSObject.Properties) {
+            if ($property.Value.scopeName -ne $scopeName) { continue }
+            foreach ($rank in @(ConvertTo-Array $property.Value.ranks)) {
+                $key = ([string]$rank.nameKey).TrimStart('@')
+                if ($key -notmatch '^RepScope_Contractor_Rank\d+$' -or $null -eq $rank.minReputation) { continue }
+                if (-not $prefixes.ContainsKey($key)) { $prefixes[$key] = [ordered]@{} }
+                $max = if ($null -ne $rank.rangeXP) { [int]$rank.minReputation + [int]$rank.rangeXP } else { $null }
+                $prefix = Set-ReputationRankThreshold -Value '' -Min ([int]$rank.minReputation) -Max $max -Scope $labels[$scopeName]
+                $prefixes[$key][$scopeName] = $prefix.TrimEnd()
+            }
+        }
+    }
+
+    return $prefixes
 }
 
 function Format-ReputationRankAmount {
@@ -1107,10 +1150,7 @@ function Get-ScmdbData {
         throw 'SCMDB cache is missing. Refresh cache before applying.'
     }
 
-    $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'scmdb-*.json' -File |
-        Where-Object { $_.Name -notlike '*.meta.json' -and $_.Name -match '(?i)-live\.' } |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
+    $cacheFile = Get-SCActiveScmdbCacheFile -CacheDirectory $cacheDir
     if ($null -eq $cacheFile) {
         throw 'SCMDB cache is missing. Refresh cache before applying.'
     }
@@ -1139,10 +1179,7 @@ function Get-CurrentScmdbCacheVersion {
         return $null
     }
 
-    $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'scmdb-*.json' -File |
-        Where-Object { $_.Name -notlike '*.meta.json' -and $_.Name -match '(?i)-live\.' } |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
+    $cacheFile = Get-SCActiveScmdbCacheFile -CacheDirectory $cacheDir
     if ($null -eq $cacheFile) {
         return $null
     }
@@ -1437,6 +1474,36 @@ function Add-InferredReputationDescriptionKeys {
     }
 }
 
+function Get-PartialRewardPayoutText {
+    param($Data)
+
+    $textByIndex = @{}
+    if ($NoReputationIntel) { return $textByIndex }
+    $pools = @(ConvertTo-Array $Data.partialRewardPayoutPools)
+    for ($index = 1; $index -lt $pools.Count; $index++) {
+        $parts = @(
+            foreach ($tier in @(ConvertTo-Array $pools[$index])) {
+                if ($null -eq $tier.minPercentage -or $null -eq $tier.maxPercentage -or $null -eq $tier.currencyRewardMultiplier) { continue }
+                $credits = ([decimal]$tier.currencyRewardMultiplier * 100).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)
+                $part = "$($tier.minPercentage)–$($tier.maxPercentage)% задачи → $credits% кредитов"
+                $reputation = @(
+                    $tier.reputationMultipliers |
+                        Where-Object { $null -ne $_.reputationRewardMultiplier } |
+                        Select-Object -ExpandProperty reputationRewardMultiplier -Unique
+                )
+                if ($reputation.Count -eq 1) {
+                    $percent = ([decimal]$reputation[0] * 100).ToString('0.##', [Globalization.CultureInfo]::InvariantCulture)
+                    $part += ", $percent% репутации"
+                }
+                $part
+            }
+        )
+        if ($parts.Count -gt 0) { $textByIndex[$index] = $parts -join ' | ' }
+    }
+
+    return $textByIndex
+}
+
 function New-RewardMap {
     param(
         [Parameter(Mandatory = $true)]$Scmdb,
@@ -1451,6 +1518,8 @@ function New-RewardMap {
 
     $descriptionMap = @{}
     $descriptionReputationMap = @{}
+    $payoutTextByIndex = Get-PartialRewardPayoutText -Data $data
+    $payoutIndexesByDescription = @{}
     $titleMap = @{}
     $titleDescriptionMap = @{}
     $reputationRankThresholds = @{}
@@ -1497,6 +1566,10 @@ function New-RewardMap {
         }
 
         $descKey = Get-ContractLocKey -Contract $contract -LocKeyProperty 'descriptionLocKey' -FallbackKeyProperty 'descriptionKey'
+        if ($descKey -and $payoutTextByIndex.Count -gt 0) {
+            if (-not $payoutIndexesByDescription.ContainsKey($descKey)) { $payoutIndexesByDescription[$descKey] = @{} }
+            $payoutIndexesByDescription[$descKey][[int]$contract.partialRewardPayoutIndex] = $true
+        }
         if (
             -not [string]::IsNullOrWhiteSpace($titleKey) -and
             -not [string]::IsNullOrWhiteSpace($descKey) -and
@@ -1593,6 +1666,8 @@ function New-RewardMap {
     return [pscustomobject]@{
         DescriptionMap = $descriptionMap
         DescriptionReputationMap = $descriptionReputationMap
+        DescriptionPayoutIndexes = $payoutIndexesByDescription
+        PayoutTextByIndex = $payoutTextByIndex
         TitleMap = $titleMap
         TitleDescriptionMap = $titleDescriptionMap
         ReputationRankThresholds = $reputationRankThresholds
@@ -1912,7 +1987,7 @@ function Get-LatestQuestSiblingCacheFile {
     }
 
     return Get-ChildItem -LiteralPath $cacheDir -Filter $Filter -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '(?i)-live\.' } |
+        Where-Object { $_.Name -match '(?i)-(live|ptu)\.' } |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1
 }
@@ -2145,7 +2220,31 @@ function New-ScmdbEnrichmentMap {
         $itemsByName[$name].Add($item)
     }
     $productsByBlueprint = @{}
-    foreach ($record in @($catalog.blueprintData.blueprints)) { $productsByBlueprint[[string]$record.guid] = [string]$record.productEntityClass }
+    $consumableProducts = @{}
+    $hintRecords = @(
+        foreach ($record in @($catalog.blueprintData.blueprints)) {
+            $product = [string]$record.productEntityClass
+            $productsByBlueprint[[string]$record.guid] = $product
+            if (-not $product) { continue }
+            if ($record.type -eq 'ammo') { $consumableProducts[$product] = $true }
+            $item = $itemsByGuid[$product]
+            $familyName = Normalize-SCCraftingProductName -Name ([string]$record.productName)
+            if (($item.attachType -eq 'WeaponAttachment' -and (Get-SCWeaponAttachmentSubcategory -Slot $item.attachSubType)) -or
+                ($familyName -and $FamilyMap[$familyName].category -eq 'Материалы/особое')) {
+                $record
+            }
+        }
+    )
+    $recipeHints = @{}
+    if ($hintRecords.Count -gt 0) {
+        $hintBlueprints = [pscustomobject]@{ version = $version; blueprints = $hintRecords }
+        $recipes = ConvertTo-SCCraftingRecipes -BlueprintData $hintBlueprints -ItemData $catalog.itemData
+        foreach ($group in @($recipes | Group-Object -Property productEntityClass)) {
+            if ($group.Count -eq 1) {
+                $recipeHints[$group.Name] = @(Get-SCCraftingIngredientHints -Recipe $group.Group[0])
+            }
+        }
+    }
     $rewardProducts = @{}
     $missionData = (Get-ScmdbData).Data
     foreach ($pool in @($missionData.blueprintPools.PSObject.Properties)) {
@@ -2170,6 +2269,7 @@ function New-ScmdbEnrichmentMap {
         $category = 'Не распознано'
         $typeRu = ConvertTo-RussianItemType -Value $type
         $slot = $null
+        $subcategory = $null
         switch -Regex ([string]$item.attachType) {
             '^Char_' { $category = 'Броня/одежда'; $slot = ConvertTo-ArmorSlot -Item ([pscustomobject]@{name=$name;type=$item.attachType}); break }
             '^WeaponPersonal$' { $category = 'Оружие'; break }
@@ -2177,7 +2277,11 @@ function New-ScmdbEnrichmentMap {
             '^(WeaponMining|MiningModifier|SalvageModifier)$' { $category = 'Горное оборудование'; break }
             '^WeaponGun$' { $category = 'Корабельные орудия'; break }
             '^Container$' { if ($name -match '(?i)\bOre\s+Pod$') { $category = 'Горное оборудование' }; break }
-            '^WeaponAttachment$' { $category = 'Снаряжение/расходники'; break }
+            '^WeaponAttachment$' {
+                $subcategory = Get-SCWeaponAttachmentSubcategory -Slot $item.attachSubType
+                $category = if ($subcategory) { 'Оружейные насадки' } else { 'Снаряжение/расходники' }
+                break
+            }
         }
         $familyName = Normalize-SCCraftingProductName -Name $name
         if ($FamilyMap.ContainsKey($familyName)) {
@@ -2185,13 +2289,16 @@ function New-ScmdbEnrichmentMap {
             $family = $FamilyMap[$familyName]
             $category = [string]$family.category
             if (-not [string]::IsNullOrWhiteSpace([string]$family.type)) { $typeRu = [string]$family.type }
+            if ($family.subcategory) { $subcategory = [string]$family.subcategory }
         }
         elseif ($category -eq 'Броня/одежда') {
             switch ([string]$item.attachSubType) { Heavy { $typeRu = 'тяжёлая броня' }; Medium { $typeRu = 'средняя броня' }; Light { $typeRu = 'лёгкая броня' } }
         }
+        if ($consumableProducts.ContainsKey([string]$item.entityClass)) { $category = 'Снаряжение/расходники' }
         $map[$name] = [pscustomobject]@{
             found = ($category -ne 'Не распознано'); source = 'scmdb'; category = $category; type = $typeRu
-            subcategory = $(if ($FamilyMap.ContainsKey($familyName)) { [string]$FamilyMap[$familyName].subcategory } else { $null })
+            subcategory = $subcategory
+            ingredientHints = $recipeHints[[string]$item.entityClass]
             slot = $slot; size = [string]$item.size; grade = [string]$item.grade; class = [string]$item.componentClass
             manufacturer = [string]$item.manufacturer; entityClass = [string]$item.entityClass; gameVersion = $version
         }
@@ -3377,6 +3484,8 @@ function Get-BlueprintSubcategoryRank {
         if ($Subcategory -eq 'Добывающие лазеры') { return 0 }
         if ($Subcategory -eq 'Модули добычи') { return 1 }
         if ($Subcategory -eq 'Рудные контейнеры') { return 2 }
+        if ($Subcategory -eq 'Горные гаджеты') { return 3 }
+        if ($Subcategory -eq 'Ручные инструменты') { return 4 }
         return 999
     }
 
@@ -3388,13 +3497,17 @@ function Get-BlueprintSubcategoryRank {
         return Get-FpsWeaponSubcategoryRank -Subcategory $Subcategory
     }
 
+    if ($Category -eq 'Оружейные насадки') {
+        return [array]::IndexOf(@('Оптика', 'Дульные насадки', 'Подствольное оборудование', 'Прочее'), $Subcategory)
+    }
+
     return 999
 }
 
 function Test-UseBlueprintSubcategories {
     param([string]$Category)
 
-    return $Category -in @('Корабельные компоненты', 'Корабельные орудия', 'Горное оборудование', 'Броня/одежда', 'Оружие')
+    return $Category -in @('Корабельные компоненты', 'Корабельные орудия', 'Горное оборудование', 'Броня/одежда', 'Оружие', 'Оружейные насадки')
 }
 
 function Test-IncludePlanetRecipe {
@@ -3611,7 +3724,12 @@ function Format-BlueprintLine {
         [switch]$OmitType
     )
 
-    return "- $(Format-DisplayName -Name $Name)"
+    $text = "- $(Format-DisplayName -Name $Name)"
+    $info = $script:BlueprintEnrichment[$Name]
+    if ($info -and $info.ingredientHints) {
+        $text += ' — ' + ($info.ingredientHints -join ' | ')
+    }
+    return $text
 }
 
 function Get-ReputationAmountList {
@@ -3787,7 +3905,7 @@ function Format-ReputationDescriptionBlock {
     $allEntries = @(Get-ReputationEntryList -EntryMap $Group.ReputationEntrySignatures)
     $singleScopeSuffix = ''
 
-    if ($amounts.Count -eq 1 -and $allEntries.Count -le 1) {
+    if ($Group.ReputationSignatures.Count -eq 1 -or ($amounts.Count -eq 1 -and $allEntries.Count -le 1)) {
         return "<EM4>Репутация</EM4>: $(Format-ReputationEntryList -Entries $allEntries)"
     }
 
@@ -3977,6 +4095,7 @@ $descriptionReputationMap = $rewardInfo.DescriptionReputationMap
 $titleRewardMap = $rewardInfo.TitleMap
 $reputationRankThresholdMap = $rewardInfo.ReputationRankThresholds
 $reputationRankRangeMap = ConvertTo-ReputationRankRangeMap -Thresholds $reputationRankThresholdMap
+$sharedContractorRankPrefixes = Get-SharedContractorRankPrefixes -Data $scmdb.Data
 $reputationScopeLocalizationMap = New-ReputationScopeLocalizationMap -Data $scmdb.Data -LocalizationMap $lineValues
 $uniqueBlueprintNames = Get-UniqueBlueprintNames -DescriptionMap $descriptionRewardMap
 $script:BlueprintEnrichment = New-EnrichmentMap -Names $uniqueBlueprintNames
@@ -4084,7 +4203,7 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
             if (Test-ReputationRankKey -Key $key) {
                 $changedReputationRankLines++
             }
-            elseif ($currentValue -match '^<EM\d>Репутация') {
+            elseif ($currentValue -match '^<EM\d>(?:Репутация|Частичная выплата)') {
                 $changedReputationDescriptionLines++
             }
             else {
@@ -4097,7 +4216,12 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
     if (-not $NoReputationIntel -and $reputationRankRangeMap.ContainsKey($key)) {
         $seenReputationRankKeys[$key] = $true
         $rankRange = $reputationRankRangeMap[$key]
-        $newRankValue = Set-ReputationRankThreshold -Value $currentValue -Min ([int]$rankRange.Min) -Max $rankRange.Max
+        $newRankValue = if ($sharedContractorRankPrefixes.ContainsKey($key) -and $sharedContractorRankPrefixes[$key].Count -gt 1) {
+            ($sharedContractorRankPrefixes[$key].Values -join ' ') + ' ' + (Remove-ReputationRankThreshold -Value $currentValue)
+        }
+        else {
+            Set-ReputationRankThreshold -Value $currentValue -Min ([int]$rankRange.Min) -Max $rankRange.Max
+        }
         if ($newRankValue -ne $currentValue) {
             $lines[$i] = $rawKey + '=' + $newRankValue
             $changedLines++
@@ -4139,7 +4263,15 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
         }
     }
 
-    if ($descriptionRewardMap.ContainsKey($key) -or $descriptionReputationMap.ContainsKey($key)) {
+    $payoutIndexes = $rewardInfo.DescriptionPayoutIndexes[$key]
+    $payoutOptions = @(
+        if ($payoutIndexes) {
+            foreach ($index in ($payoutIndexes.Keys | Sort-Object)) {
+                if ($rewardInfo.PayoutTextByIndex.ContainsKey($index)) { $rewardInfo.PayoutTextByIndex[$index] }
+            }
+        }
+    )
+    if ($descriptionRewardMap.ContainsKey($key) -or $descriptionReputationMap.ContainsKey($key) -or $payoutOptions.Count -gt 0) {
         if ($descriptionRewardMap.ContainsKey($key)) {
             $seenDescriptionKeys[$key] = $true
         }
@@ -4158,6 +4290,11 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
         }
 
         $newValue = $cleanValue
+
+        if ($payoutOptions.Count -gt 0) {
+            $payoutHeader = if ($payoutIndexes.Count -gt 1) { 'Частичная выплата по вариантам' } else { 'Частичная выплата' }
+            $newValue = "<EM4>$payoutHeader</EM4>: " + ($payoutOptions -join ' / ') + '\n\n' + $newValue
+        }
 
         if ($descriptionReputationMap.ContainsKey($key)) {
             $reputationBlock = Format-ReputationDescriptionBlock -Group $descriptionReputationMap[$key]

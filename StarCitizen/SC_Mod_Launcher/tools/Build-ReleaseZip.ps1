@@ -1,7 +1,14 @@
 ﻿param(
-    [string]$Version = '2.1.12',
+    [string]$Version = '2.1.13',
     [ValidateSet('Full', 'CurrentRelease')]
-    [string]$ValidationProfile = 'Full'
+    [string]$ValidationProfile = 'CurrentRelease',
+    [ValidatePattern('^\d+\.\d+\.\d+-(live|ptu)\.\d+$')]
+    [string]$ReleaseCacheBuild = '5.0.0-live.13468618',
+    [string]$ReleaseRuScTag = '5.0.0-v145',
+    [string]$StarterFileName = 'global.ini.20261219-5.0.0-v145.starter-clean.bak',
+    [int]$ExpectedBlueprintCount = 1721,
+    [string]$WarmupGamePath,
+    [switch]$RequireFreshWiki = $true
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,8 +20,12 @@ $ZipPath = Join-Path $DistDir "SC_Mod_Launcher_$Version.zip"
 $StageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("sc-mod-launcher-release-" + [guid]::NewGuid().ToString('N'))
 $PackageRoot = Join-Path $StageRoot 'SC_Mod_Launcher'
 $SeedSnapshotRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("sc-mod-launcher-release-seeds-" + [guid]::NewGuid().ToString('N'))
-$ReleaseCacheBuild = '4.10.3-live.13165946'
-$ReleaseRuScTag = '4.10.3-v136'
+if (-not $WarmupGamePath) {
+    $WarmupGamePath = Join-Path $StageRoot 'warmup-fixture'
+    New-Item -ItemType Directory -Path $WarmupGamePath -Force | Out-Null
+    $patch = ($ReleaseCacheBuild -split '-')[0]
+    [System.IO.File]::WriteAllText((Join-Path $WarmupGamePath 'build_manifest.id'), '{"Data":{"Branch":"sc-alpha-' + $patch + '"}}')
+}
 
 $packageItems = @(
     'SC_Mod_Launcher.ps1',
@@ -35,16 +46,17 @@ $packageItems = @(
 )
 
 $releaseSeedItems = @(
-    'backups\global.ini.20261115-180404.starter-clean.bak',
-    'backups\global.ini.20261115-180404.starter-clean.bak.meta.json',
-    'modules\scmdb\cache\scmdb-4.10.3-live.13165946.json',
-    'modules\scmdb\cache\scmdb-4.10.3-live.13165946.json.meta.json',
-    'modules\scmdb\cache\crafting-catalog-4.10.3-live.13165946.json',
-    'modules\mining\cache\craft-family-index-4.10.3-live.13165946.json',
-    'modules\mining\cache\mining-data-4.10.3-live.13165946.json',
-    'modules\mining\cache\refinery-yields-4.10.3-live.13165946.json',
-    'modules\mining\cache\raw-ore-buy-prices-4.10.3-live.13165946.json',
-    'modules\mining\cache\wiki-item-passports-4.10.3-live.13165946.json'
+    "backups\$StarterFileName",
+    "backups\$StarterFileName.meta.json",
+    "modules\scmdb\cache\scmdb-$ReleaseCacheBuild.json",
+    "modules\scmdb\cache\scmdb-$ReleaseCacheBuild.json.meta.json",
+    "modules\scmdb\cache\crafting-catalog-$ReleaseCacheBuild.json",
+    'modules\scmdb\cache\active-build.json',
+    "modules\mining\cache\craft-family-index-$ReleaseCacheBuild.json",
+    "modules\mining\cache\mining-data-$ReleaseCacheBuild.json",
+    "modules\mining\cache\refinery-yields-$ReleaseCacheBuild.json",
+    "modules\mining\cache\raw-ore-buy-prices-$ReleaseCacheBuild.json",
+    "modules\mining\cache\wiki-item-passports-$ReleaseCacheBuild.json"
 )
 
 $managedPaths = @('.')
@@ -166,6 +178,9 @@ function Assert-ReleasePackageContents {
             throw "Unlisted backup or cache entered the release: $relative"
         }
     }
+    $activeFile = Join-Path $PackageRoot 'modules\scmdb\cache\active-build.json'
+    $active = Get-Content -LiteralPath $activeFile -Encoding UTF8 -Raw | ConvertFrom-Json
+    if ($active.cacheKey -ne $ReleaseCacheBuild) { throw 'Packaged active build does not match the warmed build.' }
     $starter = Join-Path $PackageRoot $releaseSeedItems[0]
     $metadata = Get-Content -LiteralPath ($starter + '.meta.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($metadata.kind -ne 'clean' -or $metadata.localization.tagName -ne $ReleaseRuScTag -or
@@ -179,18 +194,19 @@ function Assert-ReleasePackageContents {
 function Update-ReleaseCacheSeeds {
     $refreshStartedUtc = [DateTime]::UtcNow
     $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $warmupOutput = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ProjectDir 'SC_Mod_Launcher.ps1') -LivePath $ProjectDir -WarmCache 2>&1 | ForEach-Object { [string]$_ })
+    $warmupTarget = if ($WarmupGamePath) { $WarmupGamePath } else { $ProjectDir }
+    $warmupOutput = @(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ProjectDir 'SC_Mod_Launcher.ps1') -LivePath $warmupTarget -WarmCache 2>&1 | ForEach-Object { [string]$_ })
     $warmupExitCode = $LASTEXITCODE
     $warmupOutput | Out-Host
     $fallbackLines = @($warmupOutput | Where-Object { $_ -match '(?i)\bFALLBACK\b' })
     $unexpectedFallback = @($fallbackLines | Where-Object { $_ -notmatch '^(Source Wiki item passports: FALLBACK;|Cache mining item passports: FALLBACK;)' })
-    if ($warmupExitCode -ne 0 -or $unexpectedFallback.Count -gt 0) {
-        throw 'Release requires a fresh successful cache warmup; only an explicitly identified Wiki fallback is allowed.'
+    if ($warmupExitCode -ne 0 -or $unexpectedFallback.Count -gt 0 -or ($RequireFreshWiki -and $fallbackLines.Count -gt 0)) {
+        throw 'Release requires a fresh successful cache warmup from every required source.'
     }
     $passportItems = @($releaseSeedItems | Where-Object { $_ -like 'modules\mining\cache\wiki-item-passports-*.json' })
     if ($passportItems.Count -ne 1) { throw 'Release must contain exactly one Wiki passport seed.' }
     $passport = Get-Content -LiteralPath (Join-Path $ProjectDir $passportItems[0]) -Encoding UTF8 -Raw | ConvertFrom-Json
-    $requestedVersion = $ReleaseCacheBuild -replace '-live\.', '-LIVE.'
+    $requestedVersion = $ReleaseCacheBuild -replace '-live\.', '-LIVE.' -replace '-ptu\.', '-PTU.'
     if ($passport.schemaVersion -ne 3 -or $passport.cacheKey -ne $ReleaseCacheBuild -or $passport.requestedGameVersion -ne $requestedVersion -or
         $passport.source -ne 'Star Citizen Wiki' -or -not ($passport.records -is [System.Array]) -or @($passport.records).Count -lt 1) {
         throw 'Release Wiki cache identity or records are invalid.'
@@ -208,7 +224,9 @@ function Update-ReleaseCacheSeeds {
         Write-Host "Release Wiki fallback accepted: $($passport.gameVersion) for $requestedVersion; source timestamp: $($passport.createdAt)"
     }
     elseif ($passport.versionMatch -notin @('exact', 'compatible') -or
-        [string]$passport.gameVersion -notlike (($ReleaseCacheBuild -split '-')[0] + '-LIVE.*')) {
+        [string]$passport.gameVersion -notmatch '^(\d+\.\d+\.\d+)-(LIVE|PTU)\.\d+$' -or
+        [version]($passport.gameVersion -split '-')[0] -gt [version]($ReleaseCacheBuild -split '-')[0] -or
+        ($passport.versionMatch -eq 'exact' -and $passport.gameVersion -ne $requestedVersion)) {
         throw 'Release Wiki cache declares an unreported fallback or incompatible build.'
     }
     foreach ($item in @($releaseSeedItems | Where-Object { $_ -like 'modules\*\cache\*' })) {
@@ -223,10 +241,11 @@ try {
     & (Join-Path $ScriptDir 'Test-ReleaseCacheFreshness.ps1') | Out-Host
     Update-ReleaseCacheSeeds
     Save-ReleaseSeedSnapshot
-    & (Join-Path $ScriptDir 'Test-Sc4103.ps1') | Out-Host
+    & (Join-Path $ScriptDir 'Test-LoreToggle.ps1') | Out-Host
     # CurrentRelease reuses the saved historical regressions and verifies the
     # changed release contract, fresh data, actual UI and extracted installer.
     if ($ValidationProfile -eq 'Full') {
+    & (Join-Path $ScriptDir 'Test-Sc4103.ps1') | Out-Host
     & (Join-Path $ScriptDir 'Test-GameMenuVersion.ps1') | Out-Host
     & (Join-Path $ScriptDir 'Test-CraftingCatalog.ps1') | Out-Host
     & (Join-Path $ScriptDir 'Test-UnnamedCraftRecipes.ps1') | Out-Host
@@ -234,7 +253,6 @@ try {
     & (Join-Path $ScriptDir 'Test-Scaffold.ps1') | Out-Host
     & (Join-Path $ScriptDir 'Test-Sc4102.ps1') | Out-Host
     & (Join-Path $ScriptDir 'Test-PlanetRingSections.ps1') -WorkRoot (Join-Path $StageRoot 'ring-regression') | Out-Host
-    & (Join-Path $ScriptDir 'Test-LoreToggle.ps1') | Out-Host
     & (Join-Path $ScriptDir 'Test-UpdateTransport.ps1') | Out-Host
     }
     & (Join-Path $ScriptDir 'Build-WpfLauncher.ps1') | Out-Host
@@ -294,7 +312,8 @@ try {
     Compress-Archive -LiteralPath $stageItems.FullName -DestinationPath $ZipPath -Force
     $hash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
 
-    & (Join-Path $ScriptDir 'Test-UpdateInstaller.ps1') -PackagePath $ZipPath | Out-Host
+    & (Join-Path $ScriptDir 'Test-UpdateInstaller.ps1') -PackagePath $ZipPath -ReleaseCacheBuild $ReleaseCacheBuild `
+        -ReleaseRuScTag $ReleaseRuScTag -StarterFileName $StarterFileName -ExpectedVersion $Version -ExpectedBlueprintCount $ExpectedBlueprintCount | Out-Host
 
     Write-Host "Built: $ZipPath"
     Write-Host "Version: $Version"

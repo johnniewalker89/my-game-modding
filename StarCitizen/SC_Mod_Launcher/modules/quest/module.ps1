@@ -352,7 +352,19 @@ function Invoke-SCQuestRecipeEngine {
     $tempReport = Join-Path $tempRoot 'quest-engine-report.json'
 
     New-Item -ItemType Directory -Force -Path $tempLoc | Out-Null
-    [System.IO.File]::WriteAllLines($tempGlobal, @($Context.Lines), $Context.EncodingInfo.Encoding)
+    # Event progress is rebuilt after the quest pass. Remove it here so it cannot hide older reputation and payout prefixes.
+    $engineLines = foreach ($line in $Context.Lines) {
+        if ($line.Contains('Очки события (RSI Discovery Month)')) {
+            $separator = $line.IndexOf('=')
+            if ($separator -gt 0) {
+                $value = Remove-SCQuestEventProgressBlock -Value $line.Substring($separator + 1)
+                $line.Substring(0, $separator + 1) + $value
+                continue
+            }
+        }
+        $line
+    }
+    [System.IO.File]::WriteAllLines($tempGlobal, @($engineLines), $Context.EncodingInfo.Encoding)
 
     $arguments = @{
         GlobalIniPath = $tempGlobal
@@ -705,10 +717,7 @@ function Get-SCQuestScmdbData {
         throw 'SCMDB cache is missing. Refresh cache before applying.'
     }
 
-    $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'scmdb-*.json' -File |
-        Where-Object { $_.Name -notlike '*.meta.json' -and $_.Name -match '(?i)-live\.' } |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
+    $cacheFile = Get-SCActiveScmdbCacheFile -CacheDirectory $cacheDir
     if ($null -eq $cacheFile) {
         throw 'SCMDB cache is missing. Refresh cache before applying.'
     }
@@ -1130,7 +1139,7 @@ function Get-SCQuestCraftFamilyIndex {
 
     if ($null -eq $cacheFile) {
         $cacheFile = Get-ChildItem -LiteralPath $cacheDir -Filter 'craft-family-index-*.json' -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '(?i)-live\.' } |
+            Where-Object { $_.Name -match '(?i)-(live|ptu)\.' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
     }
@@ -1280,6 +1289,7 @@ function Get-SCQuestKnownCategoryNames {
         'Горное оборудование',
         'Броня/одежда',
         'Оружие',
+        'Оружейные насадки',
         'Снаряжение/расходники',
         'Материалы/особое',
         'Не распознано'
@@ -1292,7 +1302,9 @@ function Get-SCQuestSelectableCategoryNames {
         'Корабельные орудия',
         'Горное оборудование',
         'Броня/одежда',
-        'Оружие'
+        'Оружие',
+        'Оружейные насадки',
+        'Материалы/особое'
     )
 }
 

@@ -554,11 +554,64 @@ function Apply-SCPatchOperationsToLines {
     }
 }
 
+function Get-SCLocalizationSource {
+    param([string]$GlobalIniPath)
+
+    $localization = $null
+    $statePath = Join-Path (Split-Path -Parent $GlobalIniPath) 'sc-mod-launcher-rusc.json'
+    if (Test-Path -LiteralPath $statePath -PathType Leaf) {
+        try {
+            $state = Get-Content -LiteralPath $statePath -Encoding UTF8 -Raw | ConvertFrom-Json
+            if ($state.tagName) { $localization = $state }
+        }
+        catch {
+            # Manually installed locales may have no readable launcher state.
+        }
+    }
+
+    if ($null -eq $localization) {
+        $reader = [System.IO.File]::OpenText($GlobalIniPath)
+        try {
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if ($line -match '^Frontend_PU_Version(?:,P)?=.*?Русификатор RuSC:\s*(?<tag>\d+\.\d+\.\d+-v\d+(?:-ptu)?)(?:\s|$)') {
+                    $localization = [pscustomobject]@{ tagName = $Matches['tag'] }
+                    break
+                }
+            }
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+
+    $build = ''
+    $directory = [System.IO.Path]::GetDirectoryName($GlobalIniPath)
+    for ($index = 0; $directory -and $index -lt 4; $index++) {
+        $manifestPath = Join-Path $directory 'build_manifest.id'
+        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            try {
+                $manifest = Get-Content -LiteralPath $manifestPath -Encoding UTF8 -Raw | ConvertFrom-Json
+                if ($manifest.Data.Branch -and $manifest.Data.RequestedP4ChangeNum) {
+                    $build = "$($manifest.Data.Branch)|$($manifest.Data.RequestedP4ChangeNum)"
+                }
+            }
+            catch {
+                # An incomplete manifest cannot identify the original game build.
+            }
+            break
+        }
+        $directory = [System.IO.Path]::GetDirectoryName($directory)
+    }
+
+    return [pscustomobject]@{ Path = $GlobalIniPath; Build = $build; Localization = $localization }
+}
+
 function New-SCBackup {
     param(
         [Parameter(Mandatory = $true)][string]$GlobalIniPath,
         [Parameter(Mandatory = $true)][string]$BackupDirectory,
-        [string]$Suffix = 'sc-mod-launcher'
+        [string]$Suffix = 'sc-mod-launcher',
+        [string[]]$LoreHiddenKeys = @()
     )
 
     if (-not (Test-Path -LiteralPath $BackupDirectory -PathType Container)) {
@@ -569,7 +622,7 @@ function New-SCBackup {
     $backupName = "global.ini.$stamp.$Suffix.bak"
     $backupPath = Join-Path $BackupDirectory $backupName
     Copy-Item -LiteralPath $GlobalIniPath -Destination $backupPath -Force
-    Write-SCBackupMetadata -BackupPath $backupPath
+    Write-SCBackupMetadata -BackupPath $backupPath -Source (Get-SCLocalizationSource -GlobalIniPath $GlobalIniPath) -LoreHiddenKeys $LoreHiddenKeys
     return $backupPath
 }
 
@@ -612,12 +665,16 @@ function Get-SCGlobalIniBackupState {
 }
 
 function Write-SCBackupMetadata {
-    param([Parameter(Mandatory = $true)][string]$BackupPath)
+    param(
+        [Parameter(Mandatory = $true)][string]$BackupPath,
+        $Source,
+        [string[]]$LoreHiddenKeys = @()
+    )
 
     try {
         $state = Get-SCGlobalIniBackupState -Path $BackupPath
         $file = Get-Item -LiteralPath $BackupPath
-        $metadata = [pscustomobject]@{
+        $metadata = [ordered]@{
             schemaVersion = 1
             createdAt = (Get-Date).ToString('o')
             fileName = $file.Name
@@ -626,12 +683,19 @@ function Write-SCBackupMetadata {
             rawMiningMarkers = @($state.rawMiningMarkers)
             launcherMarkers = @($state.markers)
         }
+        if ($Source.Localization) { $metadata.localization = $Source.Localization }
+        if ($LoreHiddenKeys.Count -gt 0) {
+            $metadata.loreHiddenKeys = $LoreHiddenKeys
+            $metadata.sourceGlobalIniPath = $Source.Path
+            $metadata.sourceGameBuild = $Source.Build
+        }
         $json = $metadata | ConvertTo-Json -Depth 6
         $encoding = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText((Get-SCBackupMetadataPath -BackupPath $BackupPath), $json, $encoding)
     }
     catch {
-        # Backup itself is the safety artifact; metadata is useful but non-critical.
+        # An application that hides lore requires a record of where to recover it.
+        if ($LoreHiddenKeys.Count -gt 0) { throw }
     }
 }
 
@@ -692,7 +756,8 @@ function Invoke-SCModPatchPlan {
         [string]$GlobalIniPath,
         [string]$ScriptRoot,
         [hashtable]$SelectedOptionsByModule,
-        [string]$LauncherVersion
+        [string]$LauncherVersion,
+        [string]$BackupDirectory
     )
 
     $modulesRoot = Join-Path $ScriptRoot 'modules'
@@ -700,6 +765,7 @@ function Invoke-SCModPatchPlan {
     Write-Host 'Progress: apply read'
     $readStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $context = Read-SCLocalizationData -LivePath $LivePath -GlobalIniPath $GlobalIniPath
+    $context | Add-Member -NotePropertyName BackupDirectory -NotePropertyValue $BackupDirectory
     $readStopwatch.Stop()
     Write-Host "Timing: apply read: $($readStopwatch.ElapsedMilliseconds) ms"
     $sharedOperations = @(New-SCGameMenuVersionOperations -Context $context -LauncherVersion $LauncherVersion)
@@ -791,7 +857,7 @@ function Invoke-SCModPatch {
     }
 
     $planStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    $plan = Invoke-SCModPatchPlan -LivePath $LivePath -GlobalIniPath $GlobalIniPath -ScriptRoot $ScriptRoot -SelectedOptionsByModule $SelectedOptionsByModule -LauncherVersion $LauncherVersion
+    $plan = Invoke-SCModPatchPlan -LivePath $LivePath -GlobalIniPath $GlobalIniPath -ScriptRoot $ScriptRoot -SelectedOptionsByModule $SelectedOptionsByModule -LauncherVersion $LauncherVersion -BackupDirectory $BackupDirectory
     $planStopwatch.Stop()
     $context = $plan.Context
     $changedLineCount = 0
@@ -817,7 +883,12 @@ function Invoke-SCModPatch {
         if (-not $NoBackup) {
             Write-Host 'Progress: apply backup'
             $backupStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-            $backupPath = New-SCBackup -GlobalIniPath $context.GlobalIniPath -BackupDirectory $BackupDirectory
+            $loreHiddenKeys = @(
+                $plan.ModuleOperations |
+                    Where-Object { 'SC_LORE_DESCRIPTION_STRIP' -in $_.OwnedMarkers } |
+                    Select-Object -ExpandProperty Key -Unique
+            )
+            $backupPath = New-SCBackup -GlobalIniPath $context.GlobalIniPath -BackupDirectory $BackupDirectory -LoreHiddenKeys $loreHiddenKeys
             $backupStopwatch.Stop()
             $backupElapsedMs = $backupStopwatch.ElapsedMilliseconds
             Write-Host "Timing: apply backup: $backupElapsedMs ms"
