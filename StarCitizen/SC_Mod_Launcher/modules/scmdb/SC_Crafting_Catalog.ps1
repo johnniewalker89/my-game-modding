@@ -188,6 +188,22 @@ function ConvertTo-SCCraftingFamilyOptionId {
         'variant:Salvo Esteban Frag Pistol' = 'variant:Salvo Frag Pistol'
     }
     if ($aliases.ContainsKey($parts[3])) { $parts[3] = $aliases[$parts[3]] }
+    if ($parts[1] -eq 'Оружие' -and $parts[2] -eq 'Винтовки') {
+        switch -Regex ($parts[3]) {
+            '^(?:exact|variant):FSK-8 Combat Knife$' {
+                $parts[2] = 'Холодное оружие'
+                $parts[3] = 'variant:FSK-8 Combat Knife'
+            }
+            '^(?:exact|variant):GP-33 MOD Grenade Launcher$' {
+                $parts[2] = 'Гранатомёты'
+                $parts[3] = 'variant:GP-33 MOD Grenade Launcher'
+            }
+            '^variant:Novian Crossbow$' { $parts[2] = 'Арбалеты' }
+        }
+    }
+    if ($parts[1] -eq 'Оружие' -and $parts[2] -eq 'Пистолеты' -and $parts[3] -eq 'variant:Hellion Pistol') {
+        $parts[2] = 'Гранатомёты'
+    }
     if ($parts[3] -eq 'exact:Thlilye Laser Gatling' -and $parts[2] -eq 'Баллистика') { $parts[2] = 'Энергетика' }
     if ($parts[3] -in @('exact:BRVS Repeater','exact:CVSA Cannon','exact:Havoc Scattergun','exact:Hellion Scattergun','exact:Predator Scattergun') -and $parts[2] -eq 'Энергетика') { $parts[2] = 'Баллистика' }
     return ($parts -join '|')

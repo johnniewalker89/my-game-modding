@@ -7,7 +7,7 @@
     [switch]$DryRun,
     [switch]$StagingApply,
     [switch]$ApplyLive,
-    [string]$LauncherVersion = '2.1.14'
+    [string]$LauncherVersion = '2.1.15'
 )
 
 $ErrorActionPreference = 'Stop'

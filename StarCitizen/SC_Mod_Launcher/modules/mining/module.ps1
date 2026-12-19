@@ -3134,6 +3134,32 @@ function New-SCMiningPlanetCraftMap {
         }
     }
 
+    # A model and its skins share a filter only when they use the same resource types.
+    $fpsVariants = @($result.Values | Where-Object {
+        ($_.Category -eq (Get-SCMiningPlanetCategoryWeapons) -or $_.Category -eq 'Оружейные насадки') -and
+            $_.Family.Key -like 'variant:*'
+    })
+    foreach ($model in @($fpsVariants | Group-Object -Property { New-SCMiningCraftFamilyOptionId -Recipe $_ })) {
+        $resourceGroups = @($model.Group | Group-Object -Property { Get-SCMiningResourceSignature -Resources $_.Resources })
+        if ($resourceGroups.Count -le 1) { continue }
+
+        $baseName = $model.Group[0].Family.Key.Substring('variant:'.Length)
+        $baseGroup = $resourceGroups | Where-Object { $_.Group.Name -contains $baseName } | Select-Object -First 1
+        foreach ($group in $resourceGroups) {
+            if ($group -eq $baseGroup) { continue }
+
+            $resourceKey = Get-SCMiningComponentResourceFamilyKey -Resources $group.Group[0].Resources
+            foreach ($recipe in $group.Group) {
+                $recipe.Family = [pscustomobject]@{
+                    Key = ('{0}:resources:{1}' -f $recipe.Family.Key, $resourceKey)
+                    Label = $baseName
+                    Family = 'variant-resource'
+                    Token = $null
+                }
+            }
+        }
+    }
+
     return $result
 }
 
@@ -3555,6 +3581,11 @@ function Get-SCMiningPlanetBlueprintSubcategory {
         return (Get-SCMiningPlanetTextOther)
     }
     if ($Category -eq (Get-SCMiningPlanetCategoryWeapons)) {
+        $subtype = [string]$Blueprint.output.weaponSubtype
+        if ($subtype -eq 'melee' -or [string]$Blueprint.output.attachSubType -eq 'Knife' -or $name -match '(?i)\bknife\b') { return 'Холодное оружие' }
+        # The Hellion uses the sidearm slot but fires a plasma projectile with an area effect.
+        if ($subtype -eq 'launcher' -or $name -match '(?i)\bgrenade launcher\b|^Hellion(?:\s+"[^"]+")?\s+Pistol$') { return 'Гранатомёты' }
+        if ($name -match '(?i)\bcrossbow\b') { return 'Арбалеты' }
         if ($name -match '(?i)sniper|arrowhead|a03|p6-lr|scalpel|atzkav|zenith') { return (Get-SCMiningPlanetSubcategorySniperRifles) }
         if ($name -match '(?i)\bsmg\b|custodian|lumin|p8-sc|ripper|c54') { return (Get-SCMiningPlanetSubcategorySmgs) }
         if ($name -match '(?i)\bhmg\b') { return (Get-SCMiningPlanetSubcategoryHmgs) }
@@ -3581,7 +3612,7 @@ function Get-SCMiningPlanetSubcategoryRank {
         (Get-SCMiningPlanetCategoryMiningEquipment) = @((Get-SCMiningPlanetSubcategoryMiningLasers), (Get-SCMiningPlanetSubcategoryMiningModules), 'Модули утилизации', 'Горные гаджеты', 'Ручные инструменты', (Get-SCMiningPlanetSubcategoryOrePods), (Get-SCMiningPlanetTextOther))
         'Оружейные насадки' = @('Оптика', 'Дульные насадки', 'Подствольное оборудование')
         (Get-SCMiningPlanetCategoryArmor) = @((Get-SCMiningPlanetSubcategorySuperHeavyArmor), (Get-SCMiningPlanetSubcategoryHeavyArmor), (Get-SCMiningPlanetSubcategoryMediumArmor), (Get-SCMiningPlanetSubcategoryLightArmor), (Get-SCMiningPlanetSubcategoryUndersuits), (Get-SCMiningPlanetTextOther))
-        (Get-SCMiningPlanetCategoryWeapons) = @((Get-SCMiningPlanetSubcategoryRifles), (Get-SCMiningPlanetSubcategorySniperRifles), (Get-SCMiningPlanetSubcategorySmgs), (Get-SCMiningPlanetSubcategoryLmgs), (Get-SCMiningPlanetSubcategoryHmgs), (Get-SCMiningPlanetSubcategoryPistols), (Get-SCMiningPlanetSubcategoryShotguns), (Get-SCMiningPlanetTextOther))
+        (Get-SCMiningPlanetCategoryWeapons) = @((Get-SCMiningPlanetSubcategoryRifles), (Get-SCMiningPlanetSubcategorySniperRifles), (Get-SCMiningPlanetSubcategorySmgs), (Get-SCMiningPlanetSubcategoryLmgs), (Get-SCMiningPlanetSubcategoryHmgs), (Get-SCMiningPlanetSubcategoryPistols), (Get-SCMiningPlanetSubcategoryShotguns), 'Гранатомёты', 'Арбалеты', 'Холодное оружие', (Get-SCMiningPlanetTextOther))
     }
     if (-not $orders.ContainsKey($Category)) {
         return 999
@@ -3954,6 +3985,17 @@ function Get-SCMiningPlanetRecipeFamily {
     )
 
     $label = ([string]$Name).Trim()
+    if ($Category -eq 'Оружейные насадки') {
+        if ($Subcategory -eq 'Дульные насадки' -and $label -match '^(.+?)\s*([1-9]\d*)$') {
+            $base = $Matches[1].Trim()
+            return [pscustomobject]@{ Key = "variant:$base"; Label = $base; Family = 'size'; Token = [int]$Matches[2] }
+        }
+        if ($Subcategory -eq 'Подствольное оборудование' -and $label -match '^(Tracer Laser Pointer)\s+\S+$') {
+            $base = $Matches[1]
+            return [pscustomobject]@{ Key = "variant:$base"; Label = $base; Family = 'variant'; Token = $null }
+        }
+    }
+
     if ($label -match '^Monolith(?: Armor)? (Arms|Core|Helmet|Legs|Backpack)(?: Shadowflux)?$') {
         return [pscustomobject]@{ Key = 'armor:Monolith'; Label = 'Monolith'; Family = 'armor'; Token = $null }
     }
@@ -4134,7 +4176,7 @@ function Get-SCMiningPlanetRecipeFamily {
         $base = ($Matches[1] + ' ' + $Matches[2]).Trim()
         return [pscustomobject]@{ Key = "variant:$base"; Label = "$base variants"; Family = 'variant'; Token = $null }
     }
-    if ($Category -eq (Get-SCMiningPlanetCategoryWeapons) -and $label -match '^(.+?)\s+(Energy Assault Rifle|Laser Sniper Rifle|Laser Shotgun|Sniper Rifle|Twin Shotgun|Energy LMG|Pistol|SMG|Rifle|Shotgun|Crossbow|LMG|HMG)$') {
+    if ($Category -eq (Get-SCMiningPlanetCategoryWeapons) -and $label -match '^(.+?)\s+(Energy Assault Rifle|Laser Sniper Rifle|Laser Shotgun|Sniper Rifle|Twin Shotgun|Energy LMG|Pistol|SMG|Rifle|Shotgun|Crossbow|Combat Knife|Grenade Launcher|LMG|HMG)$') {
         return [pscustomobject]@{ Key = "variant:$label"; Label = "$label variants"; Family = 'variant'; Token = $null }
     }
     if ($label -match '^(Abrade|Cinch|Trawler)\s+Scraper Module$') {
@@ -4259,6 +4301,10 @@ function Format-SCMiningPlanetRecipeFamilyLabel {
         if (-not [string]::IsNullOrWhiteSpace($names)) {
             return "$($Group.Label): $names"
         }
+    }
+
+    if ($Group.Family -eq 'variant-resource') {
+        return (Format-SCMiningCompactRecipeNameList -Names @($Group.Names))
     }
 
     if ($Group.Names.Count -le 1 -or $Group.Family -eq 'exact') {

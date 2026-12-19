@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private readonly List<RecipeFamilySection> _questCraftFamilySections = new();
     private readonly List<Button> _craftFamilyActionButtons = new();
     private readonly string _rootPath;
-    private const string CurrentLauncherVersion = "2.1.14";
+    private const string CurrentLauncherVersion = "2.1.15";
     private const string GitHubReleasesApiUrl = "https://api.github.com/repos/johnniewalker89/my-game-modding/releases?per_page=30";
     private const string RuScLatestReleaseApiUrl = "https://api.github.com/repos/n1ghter/StarCitizenRu/releases/latest";
     private const string RuScRawBaseUrl = "https://raw.githubusercontent.com/n1ghter/StarCitizenRu";
@@ -206,6 +206,23 @@ public partial class MainWindow : Window
             pair => ExpandSavedOptionAliases(pair.Value).ToHashSet(StringComparer.OrdinalIgnoreCase),
             StringComparer.OrdinalIgnoreCase);
 
+        foreach (var section in _miningCraftFamilySections.Concat(_questCraftFamilySections))
+        {
+            if (!selectedByModule.TryGetValue(section.ModuleId, out var savedOptions))
+            {
+                continue;
+            }
+
+            foreach (var entry in section.Entries.Where(entry => entry.Category == "Оружейные насадки" && entry.FamilyKey.StartsWith("variant:", StringComparison.OrdinalIgnoreCase)))
+            {
+                var oldPrefix = $"{entry.Category}|{entry.Subcategory}|exact:";
+                if (entry.Names.Any(name => savedOptions.Contains(GetRecipeFamilyOptionId(section.ModuleId, $"craftFamily|{oldPrefix}{name}"))))
+                {
+                    savedOptions.Add(GetRecipeFamilyOptionId(section.ModuleId, entry.OptionId));
+                }
+            }
+        }
+
         foreach (var pair in _optionChecks)
         {
             var parts = pair.Key.Split('|', 2);
@@ -291,6 +308,31 @@ public partial class MainWindow : Window
             "variant:Salvo Esteban Frag Pistol" => "variant:Salvo Frag Pistol",
             _ => parts[3]
         };
+        if (parts[1] == "Оружие" && parts[2] == "Винтовки")
+        {
+            switch (parts[3])
+            {
+                case "exact:FSK-8 Combat Knife":
+                case "variant:FSK-8 Combat Knife":
+                    parts[2] = "Холодное оружие";
+                    parts[3] = "variant:FSK-8 Combat Knife";
+                    break;
+                case "exact:GP-33 MOD Grenade Launcher":
+                case "variant:GP-33 MOD Grenade Launcher":
+                    parts[2] = "Гранатомёты";
+                    parts[3] = "variant:GP-33 MOD Grenade Launcher";
+                    break;
+                case "variant:Novian Crossbow":
+                    parts[2] = "Арбалеты";
+                    break;
+            }
+        }
+
+        if (parts[1] == "Оружие" && parts[2] == "Пистолеты" && parts[3] == "variant:Hellion Pistol")
+        {
+            parts[2] = "Гранатомёты";
+        }
+
         if (parts[3] == "exact:Thlilye Laser Gatling" && parts[2] == "Баллистика") parts[2] = "Энергетика";
         if (parts[2] == "Энергетика" && parts[3] is "exact:BRVS Repeater" or "exact:CVSA Cannon" or "exact:Havoc Scattergun" or "exact:Hellion Scattergun" or "exact:Predator Scattergun") parts[2] = "Баллистика";
         return string.Join('|', parts);
@@ -1214,6 +1256,9 @@ public partial class MainWindow : Window
             {
                 "Пистолеты" => 900,
                 "Дробовики" => 910,
+                "Гранатомёты" => 912,
+                "Арбалеты" => 914,
+                "Холодное оружие" => 916,
                 "Прицелы" => 920,
                 "Дульные насадки" => 930,
                 "Подствольники" => 940,
