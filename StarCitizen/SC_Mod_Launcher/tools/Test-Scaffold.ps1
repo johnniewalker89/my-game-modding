@@ -563,12 +563,12 @@ $reputationCargoDescLine = [System.IO.File]::ReadAllLines($reputationCargoGlobal
     Where-Object { $_ -like 'Covalex_HaulCargo_SingleToMulti_desc_03=*' } |
     Select-Object -First 1
 Assert-True ($reputationCargoDescLine.Contains('<EM4>Репутация по вариантам</EM4>:')) 'Generic Covalex cargo descriptions should receive inferred reputation blocks from SCMDB title family.'
-Assert-True ($reputationCargoDescLine.Contains('50/500/1K/2K')) 'Generic Covalex cargo reputation block should include SCMDB variant amounts.'
+Assert-True ($reputationCargoDescLine -match '\\nCovalex \+50–[1-9][0-9 ]*\\n\\n') 'Generic Covalex cargo reputation should show a single range for the shared recipient.'
 Assert-True ($reputationCargoDescLine.Contains('Здравствуйте, generic cargo text')) 'Inferred cargo reputation block should preserve original description text.'
 $reputationCargoTitleLine = [System.IO.File]::ReadAllLines($reputationCargoGlobal, $encoding) |
     Where-Object { $_ -like 'Covalex_HaulCargo_SingleToMulti_title=*' } |
     Select-Object -First 1
-Assert-True ($reputationCargoTitleLine.Contains('[РЕП]')) 'Generic Covalex cargo title should keep a reputation marker while linked descriptions carry the exact amounts.'
+Assert-True ($reputationCargoTitleLine.Contains('[РЕП]')) 'Generic Covalex cargo title should keep a reputation marker while linked descriptions carry the reward range.'
 
 $reputationRiskLive = Join-Path $tempRoot 'RepRisk\LIVE'
 $reputationRiskLoc = Join-Path $reputationRiskLive 'data\Localization\korean_(south_korea)'

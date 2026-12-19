@@ -668,18 +668,20 @@ function Get-ContractReputationRewardEntries {
 
         $scopeGuid = [string]$reward.scopeGuid
         $factionGuid = [string]$reward.factionGuid
-        $scopeLabel = ConvertTo-ReputationScopeLabel -Data $Data -ScopeGuid $scopeGuid -LocalizationMap $LocalizationMap
-        if ($recipients.Count -gt 1 -and $factionGuid) {
-            $faction = Get-PropertyValue -Object $Data.factions -Name $factionGuid
-            if ($null -ne $faction) {
-                $nameKey = ([string]$faction.nameKey).TrimStart('@')
-                $factionName = [string]$faction.name
-                if ($LocalizationMap -and $nameKey -and $LocalizationMap[$nameKey]) {
-                    $factionName = ([string]$LocalizationMap[$nameKey]).Trim()
-                }
-                if ($factionName) { $scopeLabel = "$factionName ($scopeLabel)" }
-            }
+        $reputationTrack = ConvertTo-ReputationScopeLabel -Data $Data -ScopeGuid $scopeGuid -LocalizationMap $LocalizationMap
+        $faction = Get-PropertyValue -Object $Data.factions -Name $factionGuid
+        $nameKey = ([string]$faction.nameKey).TrimStart('@')
+        $factionName = [string]$faction.name
+        if ($LocalizationMap -and $nameKey -and $LocalizationMap[$nameKey]) {
+            $factionName = ([string]$LocalizationMap[$nameKey]).Trim()
         }
+        $recipientLabel = switch ($nameKey) {
+            'BountyHuntersGuild_RepUI_Name' { 'Охотники' }
+            'MercenaryGuild_RepUI_Name' { 'Наёмники' }
+            'TransportGuild_RepUI_Name' { 'Гильдия перевозчиков' }
+            default { if ($factionName) { $factionName } else { $reputationTrack } }
+        }
+        $scopeLabel = if ($recipients.Count -gt 1 -and $factionName) { "$factionName ($reputationTrack)" } else { $reputationTrack }
         $key = "$factionGuid|$scopeGuid|$amount"
         if ($seen.ContainsKey($key)) {
             continue
@@ -690,6 +692,9 @@ function Get-ContractReputationRewardEntries {
             Amount = $amount
             ScopeLabel = $scopeLabel
             ScopeGuid = $scopeGuid
+            FactionGuid = $factionGuid
+            RecipientLabel = $recipientLabel
+            ReputationTrack = $reputationTrack
         })
     }
 
@@ -767,15 +772,6 @@ function Add-ReputationAmountsToDescriptionEntry {
         return
     }
 
-    foreach ($entry in @($Entries)) {
-        $amount = [int]$entry.Amount
-        $scopeLabel = if ([string]::IsNullOrWhiteSpace([string]$entry.ScopeLabel)) { 'Rep' } else { [string]$entry.ScopeLabel }
-        if ($amount -gt 0) {
-            $DescriptionEntry.ReputationAmounts[[string]$amount] = $true
-            $DescriptionEntry.ReputationEntrySignatures["$scopeLabel|$amount"] = $true
-        }
-    }
-
     foreach ($systemCode in @($SystemCodes)) {
         if ([string]::IsNullOrWhiteSpace([string]$systemCode)) {
             continue
@@ -818,10 +814,8 @@ function Add-ReputationAmountsToDescriptionEntry {
         }
     }
 
-    $signature = (@($Entries | ForEach-Object { "$($_.ScopeLabel):$($_.Amount)" } | Sort-Object -Unique) -join '+')
-    if (-not [string]::IsNullOrWhiteSpace($signature)) {
-        $DescriptionEntry.ReputationSignatures[$signature] = $true
-    }
+    $signature = (@($Entries | ForEach-Object { "$($_.FactionGuid):$($_.ScopeGuid):$($_.Amount)" } | Sort-Object -Unique) -join '+')
+    $DescriptionEntry.ReputationSignatures[$signature] = @($Entries)
 }
 
 function Add-ReputationRankThreshold {
@@ -1320,11 +1314,9 @@ function New-ReputationDescriptionGroup {
     return @{
         Key = $Key
         Contracts = @{}
-        ReputationAmounts = @{}
         SystemReputationAmounts = @{}
         SystemReputationEntries = @{}
         RiskReputationEntries = @{}
-        ReputationEntrySignatures = @{}
         RiskReputationAmounts = @{}
         ReputationSignatures = @{}
     }
@@ -1357,13 +1349,13 @@ function Add-ReputationGroupIntoGroup {
         return
     }
 
-    foreach ($name in @('Contracts', 'ReputationAmounts', 'ReputationEntrySignatures', 'ReputationSignatures')) {
+    foreach ($name in @('Contracts', 'ReputationSignatures')) {
         if (-not $Target.ContainsKey($name) -or $null -eq $Target[$name]) {
             $Target[$name] = @{}
         }
         if ($Source.ContainsKey($name) -and $null -ne $Source[$name]) {
             foreach ($key in @($Source[$name].Keys)) {
-                $Target[$name][$key] = $true
+                $Target[$name][$key] = $Source[$name][$key]
             }
         }
     }
@@ -1516,6 +1508,7 @@ function New-RewardMap {
 
     $descriptionMap = @{}
     $descriptionReputationMap = @{}
+    $descriptionsWithUnrewardedVariants = @{}
     $payoutTextByIndex = Get-PartialRewardPayoutText -Data $data
     $payoutIndexesByDescription = @{}
     $titleMap = @{}
@@ -1576,7 +1569,7 @@ function New-RewardMap {
             Add-TitleDescriptionLink -TitleDescriptionMap $titleDescriptionMap -TitleKey $titleKey -DescriptionKey $descKey
         }
 
-        if (-not [string]::IsNullOrWhiteSpace($descKey) -and $reputationRewardAmounts.Count -gt 0) {
+        if ($descKey -and $reputationRewardEntries.Count -gt 0) {
             if (-not $descriptionReputationMap.ContainsKey($descKey)) {
                 $descriptionReputationMap[$descKey] = New-ReputationDescriptionGroup -Key $descKey
             }
@@ -1585,6 +1578,9 @@ function New-RewardMap {
             $debugNameForReputation = if ($contract.debugName) { [string]$contract.debugName } else { '<unknown>' }
             $reputationGroup.Contracts[$debugNameForReputation] = $true
             Add-ReputationAmountsToDescriptionEntry -DescriptionEntry $reputationGroup -Entries $reputationRewardEntries -SystemCodes $reputationSystemCodes -RiskLabel $reputationRiskLabel
+        }
+        elseif ($descKey -and -not $NoReputationIntel) {
+            $descriptionsWithUnrewardedVariants[$descKey] = $true
         }
 
         if ($rewards.Count -eq 0) {
@@ -1656,6 +1652,12 @@ function New-RewardMap {
         $signature = ($signatureParts | Sort-Object) -join '||'
         if (-not $group.RewardSignatures.ContainsKey($signature)) {
             $group.RewardSignatures[$signature] = $true
+        }
+    }
+
+    foreach ($descKey in $descriptionReputationMap.Keys) {
+        if ($descriptionsWithUnrewardedVariants.ContainsKey($descKey)) {
+            $descriptionReputationMap[$descKey].ReputationSignatures['empty'] = @()
         }
     }
 
@@ -3886,26 +3888,73 @@ function Format-ReputationRiskLabel {
     }
 }
 
+function Format-ReputationVariantRewards {
+    param([hashtable]$Variants)
+
+    $recipients = @{}
+    foreach ($signature in $Variants.Keys) {
+        foreach ($entry in $Variants[$signature]) {
+            $recipientKey = "$($entry.FactionGuid)|$($entry.ScopeGuid)"
+            if (-not $recipients.ContainsKey($recipientKey)) {
+                $recipients[$recipientKey] = [pscustomobject]@{
+                    Name = $entry.RecipientLabel
+                    Track = $entry.ReputationTrack
+                    Min = [int]$entry.Amount
+                    Max = [int]$entry.Amount
+                    Variants = @{}
+                }
+            }
+
+            $recipient = $recipients[$recipientKey]
+            $recipient.Min = [Math]::Min($recipient.Min, [int]$entry.Amount)
+            $recipient.Max = [Math]::Max($recipient.Max, [int]$entry.Amount)
+            $recipient.Variants[$signature] = $true
+        }
+    }
+
+    $duplicateNames = @{}
+    foreach ($group in @($recipients.Values | Group-Object Name)) {
+        if ($group.Count -gt 1) { $duplicateNames[$group.Name] = $true }
+    }
+
+    $formatCulture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')
+    $hasRanges = $false
+    $hasConditionalRecipients = $false
+    $parts = foreach ($recipient in @($recipients.Values | Sort-Object @{ Expression = { $_.Variants.Count -lt $Variants.Count } }, Name, Track)) {
+        $label = $recipient.Name
+        if ($duplicateNames.ContainsKey($label)) { $label = "$label ($($recipient.Track))" }
+        $text = "$label +" + $recipient.Min.ToString('N0', $formatCulture).Replace([char]0xa0, ' ').Replace([char]0x202f, ' ')
+        if ($recipient.Max -ne $recipient.Min) {
+            $text += '–' + $recipient.Max.ToString('N0', $formatCulture).Replace([char]0xa0, ' ').Replace([char]0x202f, ' ')
+            $hasRanges = $true
+        }
+        if ($recipient.Variants.Count -lt $Variants.Count) {
+            $text += ' в части вариантов'
+            $hasConditionalRecipients = $true
+        }
+        $text
+    }
+    return [pscustomobject]@{
+        Text = ($parts -join ' · ')
+        HasRanges = $hasRanges
+        HasConditionalRecipients = $hasConditionalRecipients
+    }
+}
+
 function Format-ReputationDescriptionBlock {
     param($Group)
 
-    if ($NoReputationIntel -or $null -eq $Group -or $null -eq $Group.ReputationAmounts) {
+    if ($NoReputationIntel -or $null -eq $Group -or $Group.ReputationSignatures.Count -eq 0) {
         return ''
     }
+    $rewards = Format-ReputationVariantRewards -Variants $Group.ReputationSignatures
+    if (-not $rewards.Text) { return '' }
 
-    $amounts = @(Get-ReputationAmountList -AmountMap $Group.ReputationAmounts)
-    if ($amounts.Count -eq 0) {
-        return ''
+    if ($Group.ReputationSignatures.Count -eq 1 -and -not $rewards.HasRanges) {
+        return "<EM4>Репутация</EM4>: $($rewards.Text)"
     }
 
-    $allEntries = @(Get-ReputationEntryList -EntryMap $Group.ReputationEntrySignatures)
-    $singleScopeSuffix = ''
-
-    if ($Group.ReputationSignatures.Count -eq 1 -or ($amounts.Count -eq 1 -and $allEntries.Count -le 1)) {
-        return "<EM4>Репутация</EM4>: $(Format-ReputationEntryList -Entries $allEntries)"
-    }
-
-    if (Test-ReputationSystemSplit -SystemAmountMap $Group.SystemReputationAmounts) {
+    if (-not $rewards.HasConditionalRecipients -and (Test-ReputationSystemSplit -SystemAmountMap $Group.SystemReputationAmounts)) {
         $parts = @()
         foreach ($systemKey in @($Group.SystemReputationAmounts.Keys | Sort-Object)) {
             $systemEntries = @(Get-ReputationEntryList -EntryMap $Group.SystemReputationEntries[$systemKey])
@@ -3914,16 +3963,16 @@ function Format-ReputationDescriptionBlock {
         return '<EM4>Репутация</EM4>: ' + ($parts -join ' / ')
     }
 
-    if (Test-ReputationRiskSplit -RiskAmountMap $Group.RiskReputationAmounts) {
+    if (-not $rewards.HasConditionalRecipients -and (Test-ReputationRiskSplit -RiskAmountMap $Group.RiskReputationAmounts)) {
         $parts = @()
         foreach ($riskKey in @($Group.RiskReputationAmounts.Keys | Sort-Object { Get-ReputationRiskRank -Risk $_ }, { $_ })) {
             $riskEntries = @(Get-ReputationEntryList -EntryMap $Group.RiskReputationEntries[$riskKey])
             $parts += ("{0} {1}" -f (Format-ReputationRiskLabel -Risk $riskKey), (Format-ReputationEntryList -Entries $riskEntries -OmitScopeWhenSingle))
         }
-        return "<EM4>Репутация$singleScopeSuffix</EM4>: " + ($parts -join ' / ')
+        return '<EM4>Репутация</EM4>: ' + ($parts -join ' / ')
     }
 
-    return "<EM4>Репутация по вариантам$singleScopeSuffix</EM4>: " + (Format-ReputationEntryList -Entries $allEntries)
+    return '<EM4>Репутация по вариантам</EM4>:\n' + $rewards.Text
 }
 
 function Format-RewardBlock {
