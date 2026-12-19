@@ -136,7 +136,7 @@ def _event(item: ET.Element, url: str, now: datetime) -> Event | None:
     categories = [(category.text or "").strip() for category in item.findall("category")]
     title = item.findtext("title", "")
     body = plain_text(item.findtext("description", ""))
-    if re.search(r"\b(?:PTU|EPTU|Evocati)\b", title, re.I):
+    if re.search(r"\b(?:[A-Z]*PTU|Evocati)\b", title, re.I):
         return None
     # В RSS RSI category содержит дату обновления; явный LIVE-заголовок сохраняет область.
     dated_categories = bool(categories) and all(re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", value) for value in categories)
@@ -154,6 +154,8 @@ def _event(item: ET.Element, url: str, now: datetime) -> Event | None:
     finished = timeline_time(body, r"maintenance complete|rollout complete|patch deployment complete|servers (?:online|open)|(?:was|has been) deployed", latest=True)
     resolved = bool(re.search(r"\[resolved\]", title, re.I))
     if resolved:
+        if re.search(r"\bclient[- ]hotfix\b", title, re.I) or re.match(r"\s*(?:a )?client[- ]hotfix\b", body, re.I):
+            return None
         if version and re.search(r"(?:was|has been) deployed|patch deployment complete|patch download.*available|available for download", body, re.I):
             return Event(url, "released", published.isoformat(), version, started,
                          duration_minutes=minutes, duration_kind=kind, finished_at=finished)
@@ -214,6 +216,8 @@ def build_payload(event: Event, previous: Event | None = None) -> dict:
         title = "✅ Работы завершены"
         pieces = [f"**{msk_time(event.finished_at)}**"] if event.finished_at else []
         if event.phase == "released":
+            if event.source_url.startswith("https://robertsspaceindustries.com/spectrum/"):
+                title = "✅ Вышел патч LIVE"
             if event.notes_url:
                 pieces.append(f"[Изменения патча]({event.notes_url})")
             else:

@@ -7,14 +7,17 @@ import os
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from patch_alerts import notes
 from patch_alerts.events import FEED_URL, MAX_FEED_BYTES, Event, build_payload, parse_feed
 from patch_alerts.locking import state_lock
 
 LOGGER = logging.getLogger(__name__)
+LIVE_INTERVAL = 300
 
 
 def read_json(path: Path, default: dict) -> dict:
@@ -56,6 +59,14 @@ def read_state(path: Path) -> dict:
     return state
 
 
+def _released_versions(state: dict) -> set[tuple[int, ...]]:
+    """Восстанавливает версии из истории RSS и очереди, в том числе до обновления."""
+    events = list(state.get("known", {}).values())
+    events.extend(item.get("event") for item in state.get("notices", []))
+    return {notes.version_tuple(event["version"]) for event in events
+            if event and event["phase"] == "released" and event.get("version") and not event.get("demo")}
+
+
 def observe(state: dict, records: list[tuple[str, Event | None]], now: datetime) -> tuple[dict, list[dict]]:
     """Сравнивает records со state, сохраняя последний понятный этап; первое чтение молчит."""
     primed_at = state.get("primed_at")
@@ -69,6 +80,7 @@ def observe(state: dict, records: list[tuple[str, Event | None]], now: datetime)
     if not isinstance(sequence, int) or sequence < 0:
         raise ValueError("Некорректный счётчик уведомлений")
     notices = []
+    released = _released_versions(state)
     for key, event in records:
         before = known.get(key)
         if event:
@@ -77,6 +89,11 @@ def observe(state: dict, records: list[tuple[str, Event | None]], now: datetime)
             new_known[key] = None
         if not event or not primed_at:
             continue
+        if event.phase == "released" and event.version and not event.demo:
+            version = notes.version_tuple(event.version)
+            if version in released:
+                continue
+            released.add(version)
         if before:
             previous = Event(**before)
             if previous.fingerprint == event.fingerprint:
@@ -86,7 +103,8 @@ def observe(state: dict, records: list[tuple[str, Event | None]], now: datetime)
                     continue
         else:
             previous = None
-            if key not in known and datetime.fromisoformat(event.published_at) < datetime.fromisoformat(primed_at):
+            if (key not in known and event.published_at
+                    and datetime.fromisoformat(event.published_at) < datetime.fromisoformat(primed_at)):
                 continue
         sequence += 1
         notice_id = hashlib.sha256(f"{key}\0{sequence}".encode()).hexdigest()[:24]
@@ -144,7 +162,8 @@ def _scan_locked(data_dir: Path, now: datetime, activate: bool) -> dict:
     if raw is not None:
         records = parse_feed(raw, now)
         if first_activation:
-            state = {**state, "primed_at": None, "known": {}, "delivery_started_at": now.isoformat()}
+            state = {**state, "primed_at": None, "known": {}, "delivery_started_at": now.isoformat(),
+                     "live": {"baseline": True}}
         state, notices = observe(state, records, now)
         state["last_modified"] = last_modified
         write_json(path, state)
@@ -153,11 +172,71 @@ def _scan_locked(data_dir: Path, now: datetime, activate: bool) -> dict:
     status = {"state": "ok", "mode": "delivery" if activate else "preview_no_sending", "checked_at": now.isoformat(),
               "last_success_at": now.isoformat(), "source": FEED_URL,
               "source_response": 304 if raw is None else 200,
-              "known_items": len(state.get("known", {})), "new_notices": len(notices),
+              "known_items": sum(key.startswith("https://status.robertsspaceindustries.com/") for key in state["known"]),
+              "new_notices": len(notices),
               "recorded_notices": len(state.get("notices", [])), "error": None}
     write_json(data_dir / "status.json", status)
     LOGGER.info("Источник проверен http=%s items=%s new=%s mode=%s", status["source_response"], status["known_items"], len(notices), status["mode"])
     return status
+
+
+def scan_live(data_dir: Path, now: datetime | None = None) -> dict:
+    """Проверяет LIVE отдельно от RSS и сохраняет подтверждение до появления патчноутов."""
+    now = now or datetime.now(timezone.utc)
+    with state_lock(data_dir):
+        path = data_dir / "state.json"
+        state = read_state(path)
+        if not state.get("delivery_started_at"):
+            return {"state": "waiting_for_activation"}
+        live = state.get("live", {})
+        if live.get("next_check", 0) > now.timestamp():
+            return live
+        next_check = now.timestamp() + LIVE_INTERVAL
+        live = {**live, "checked_at": now.isoformat(), "next_check": next_check, "state": "ok", "error": None}
+        try:
+            state = _check_live(state, live, now)
+        except (OSError, ValueError, HTTPException) as exc:
+            live.update(state="degraded", error=type(exc).__name__)
+            if isinstance(exc, HTTPError):
+                live["next_check"] = max(next_check, _source_retry_at(exc, now) or 0)
+                live["error"] = f"http_{exc.code}"
+            LOGGER.warning("Проверка LIVE не завершена error=%s next_check=%s", live["error"], live["next_check"])
+        state["live"] = live
+        write_json(path, state)
+        LOGGER.info("Проверка LIVE state=%s version=%s waiting_notes=%s", live["state"], live.get("version"), bool(live.get("pending")))
+        return live
+
+
+def _check_live(state: dict, live: dict, now: datetime) -> dict:
+    """Объединяет подтверждение CIG с индексом и передаёт новый выпуск в общую очередь."""
+    pending = live.get("pending")
+    candidate = notes.fetch_live()
+    if candidate and (not pending or notes.version_tuple(candidate[0]) > notes.version_tuple(pending["version"])):
+        pending = {"version": candidate[0], "url": candidate[1]}
+        live["pending"] = pending
+    baseline = live.pop("baseline", False)
+    if not pending:
+        return state
+    version = pending["version"]
+    live["version"] = version
+    if notes.version_tuple(version) <= max(_released_versions(state), default=()):
+        del live["pending"]
+        return state
+    if baseline:
+        pending["silent"] = True
+    url = notes.fetch_notes(version)
+    if not url:
+        return state
+    # У Dev Tracker нет точного времени публикации. Время наблюдения хранится отдельно.
+    event = Event(pending["url"], "released", "", version, notes_url=url)
+    if pending.get("silent"):
+        state.setdefault("known", {})[event.source_url] = asdict(event)
+    else:
+        state, created = observe(state, [(event.source_url, event)], now)
+        if created:
+            LOGGER.info("Выпуск LIVE поставлен в очередь version=%s notice=%s", version, created[0]["id"])
+    del live["pending"]
+    return state
 
 
 def _source_retry_at(exc: HTTPError, now: datetime) -> float | None:

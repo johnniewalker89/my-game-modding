@@ -12,7 +12,7 @@ from patch_alerts.delivery import WebhookClient, WebhookError
 from patch_alerts.events import Event, build_payload
 from patch_alerts.locking import state_lock
 from patch_alerts.notes import fetch_notes
-from patch_alerts.scanner import read_json, read_state, record_failure, scan_once, write_json
+from patch_alerts.scanner import read_json, read_state, record_failure, scan_live, scan_once, write_json
 
 LOGGER = logging.getLogger(__name__)
 PENDING = {"pending", "inflight", "unknown", "blocked"}
@@ -83,7 +83,7 @@ def drain_once(data_dir: Path, client: WebhookClient, now: datetime | None = Non
             LOGGER.warning("Доставка приостановлена notice=%s state=%s reason=%s http=%s retry_after=%s before_post=yes", identifier, notice["delivery"], exc.code, exc.status, max(0, round(state.get("delivery_pause_until", 0) - now.timestamp())))
             return
         event = Event(**notice["event"])
-        if event.phase == "released" and not notice.get("notes_lookup_done"):
+        if event.phase == "released" and not event.notes_url and not notice.get("notes_lookup_done"):
             try:
                 notes_url = fetch_notes(event.version)
             except Exception as exc:
@@ -193,13 +193,18 @@ class NewsWorker:
             LOGGER.info("Новостной модуль остановлен штатно")
 
     def cycle(self) -> dict:
-        """Обновляет источник и доставку независимо, в том числе во время паузы RSS."""
+        """Проверяет RSS, подтверждения LIVE и очередь независимо от ошибок соседних этапов."""
         error = None
         try:
             scan_once(self.settings.data_dir, activate=True)
         except Exception as exc:
             error = type(exc).__name__
             record_failure(self.settings.data_dir, exc, mode="delivery")
+        try:
+            live = scan_live(self.settings.data_dir)
+        except Exception as exc:
+            live = {"state": "degraded", "error": type(exc).__name__}
+            LOGGER.error("Проверка LIVE недоступна error_type=%s", live["error"])
         try:
             drain_once(self.settings.data_dir, self.client, stopped=self.stopped,
                        mention_role_id=self.settings.mention_role_id)
@@ -209,10 +214,10 @@ class NewsWorker:
             delivery = {"state": "attention", "error": error}
             LOGGER.error("Новостная очередь недоступна error_type=%s", error)
         source = read_json(self.settings.data_dir / "status.json", {})
-        error = error or source.get("error")
+        error = error or source.get("error") or live.get("error")
         status = {"state": "degraded" if error or delivery["state"] != "ok" else "ok",
                   "enabled": True, "updated_at": time.time(), "source": source,
-                  "delivery": delivery, "error": error}
+                  "live": live, "delivery": delivery, "error": error}
         write_json(self.settings.data_dir / "worker-status.json", status)
         return status
 
@@ -224,7 +229,7 @@ class NewsWorker:
                 status = self.cycle()
                 signature = (status["state"], status["error"], status["delivery"].get("error"))
                 if signature != previous:
-                    LOGGER.info("Состояние новостей state=%s source=%s delivery=%s error=%s", status["state"], status["source"].get("state"), status["delivery"]["state"], status["error"] or status["delivery"].get("error") or "none")
+                    LOGGER.info("Состояние новостей state=%s source=%s live=%s delivery=%s error=%s", status["state"], status["source"].get("state"), status["live"]["state"], status["delivery"]["state"], status["error"] or status["delivery"].get("error") or "none")
                     previous = signature
             except Exception as exc:
                 LOGGER.error("Новостной цикл не завершён error_type=%s retry_seconds=%s", type(exc).__name__, self.settings.poll_seconds)
