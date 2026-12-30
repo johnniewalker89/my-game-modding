@@ -8,6 +8,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+import discord
+
+from trader.discord_health import DiscordBackoff, retry_seconds
 from trader.marketplace import LISTING_CACHE_SECONDS, DemoMarketplace, MarketError, UexMarketplace
 from trader.store import Store, Vault
 from trader.translation import TranslationError, Translator
@@ -134,10 +137,13 @@ class TraderService:
         self.last_error: str | None = None
         self.scan_status: dict[str, dict[str, Any]] = {}
         self.schedule: Callable[[dict, list[DealCheck]], None] | None = None
+        self._recover_incoming: set[str] = set()
         for message in store.all("message"):
             if message["status"] == "sending":
                 message["status"] = "unknown"
                 store.put("message", message)
+            elif message.get("source") == "incoming" and message["status"] in {"translation_failed", "pending"}:
+                self._recover_incoming.add(message["deal_id"])
 
     async def account(self, owner_id: str, *, refresh_access: bool = True) -> dict[str, Any]:
         """Проверяет подключение и роль; refresh_access=False разрешён только для фонового чтения."""
@@ -365,6 +371,8 @@ class TraderService:
         for row in rows:
             deal_id = stable_id(owner, account["username"], str(row["id"]))
             old = saved.get(deal_id, {})
+            if old.get("discord_retry_at", 0) > now:
+                continue
             advertiser = bool(row["is_listing_advertiser"])
             own_closed = bool(row.get("date_closed") if advertiser else row.get("date_closed_client"))
             peer_closed = bool(row.get("date_closed_client") if advertiser else row.get("date_closed"))
@@ -377,7 +385,7 @@ class TraderService:
             added = row.get("date_added") or 0
             first_message = (not closed and old.get("current") is True and not old.get("thread_id")
                              and added > account["since"] and now - added < HISTORY_SECONDS)
-            pending = old.get("sync_pending", False)
+            pending = old.get("sync_pending", False) or deal_id in self._recover_incoming
             history = bool(force or changed or closure or archive or first_message or pending
                            or now - old.get("checked_at", 0) >= HISTORY_SECONDS)
             # При первом подключении старый архив уступает новым сообщениям.
@@ -477,6 +485,8 @@ class TraderService:
                 return 0
             self._check_connection(account)
             old = self.store.get("deal", check.deal_id) or {}
+            if old.get("discord_retry_at", 0) > time.time():
+                return 0
             closed = check.own_closed or check.peer_closed
             if not check.listing and not closed:
                 current = old.get("current")
@@ -513,7 +523,21 @@ class TraderService:
                     history = await self._read_history(account, check, background=False)
                 self._check_connection(account)
                 messages, received, history_ms = history
-                processed = await self._sync_history(account, deal, messages, received)
+                try:
+                    processed = await self._sync_history(account, deal, messages, received)
+                except (DiscordBackoff, discord.RateLimited, discord.HTTPException) as exc:
+                    if isinstance(exc, discord.HTTPException):
+                        if exc.status != 429:
+                            raise
+                        delay = retry_seconds(exc.response.headers) or 60
+                    else:
+                        delay = exc.retry_after
+                    deal["discord_retry_at"] = time.time() + max(1, delay)
+                    self.store.put("deal", deal)
+                    errors[check.deal_id] = "discord_rate_limited"
+                    LOGGER.warning("Доставка отложена deal=%s discord_retry_after=%.1f", check.deal_id, delay)
+                    return 0
+                self._recover_incoming.discard(check.deal_id)
                 if processed:
                     LOGGER.info("История UEX получена deal=%s history_ms=%s delivered=%s", check.deal_id, history_ms, processed)
             if not closed and current is None:
@@ -545,6 +569,7 @@ class TraderService:
                 deal["paused"] = False
         deal["checked_at"] = time.time()
         deal.pop("sync_pending", None)
+        deal.pop("discord_retry_at", None)
         self.store.put("deal", deal)
         return processed
 
@@ -577,24 +602,28 @@ class TraderService:
         if recover_own:
             record["status"] = "pending"
             self.store.put("message", record)
-        language = None
-        record["translated"] = ""
         started = time.monotonic()
-        if self.conversation_preferences(account["owner_id"]).translation_enabled:
+        enabled = not from_self and self.conversation_preferences(account["owner_id"]).translation_enabled
+        if not enabled:
+            record.update(translated="", message_language=None, translation_unavailable=False)
+        elif not record.get("translation_ready"):
             try:
                 translated = await self.translator.translate_incoming(
                     record["original"], (deal["title"], deal["peer"]),
                     context={"item": deal["title"], "quality": deal.get("quality"),
                              "player_action": deal.get("trade_type")})
             except TranslationError as exc:
-                record["status"] = "translation_failed"
-                self.store.put("message", record)
+                record.update(translated="", message_language=None, translation_unavailable=True)
                 LOGGER.warning("Перевод входящего недоступен message=%s reason=%s", record["id"], exc.code)
-                return 0
-            record["translated"] = translated.text
-            language = translated.language
+            else:
+                record.update(translated=translated.text, message_language=translated.language,
+                              translation_unavailable=False)
+        # Повтор после отказа Discord пользуется готовым текстом даже после перезапуска.
+        record.update(status="pending", translation_ready=True)
+        language = record.get("message_language")
         translated_at = time.monotonic()
         record["show_original"] = bool(record["translated"] and record["translated"] != record["original"])
+        self.store.put("message", record)
         current = await self.account(account["owner_id"])
         self._check_connection(account)
         if current["username"] != deal["account"]:
@@ -606,6 +635,11 @@ class TraderService:
         self.store.put("message", record)
         try:
             record["display_id"] = await self.sink.incoming(deal, record)
+        except DiscordBackoff:
+            # Адаптер подтверждает, что ещё ни одна часть сообщения не ушла.
+            record["status"] = "pending"
+            self.store.put("message", record)
+            raise
         except Exception:
             record["status"] = "unknown"
             self.store.put("message", record)

@@ -71,7 +71,9 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
     async with httpx.AsyncClient(timeout=90, transport=http_transport) as client:
         translator = Translator(client, settings.translator, settings.translate_url,
                                 settings.azure_key, settings.azure_region,
-                                groq_key=settings.groq_key, groq_model=settings.groq_model)
+                                groq_key=settings.groq_key, groq_model=settings.groq_model,
+                                cloudflare_account_id=settings.cloudflare_account_id,
+                                cloudflare_api_token=settings.cloudflare_api_token, store=store)
         bot = TraderBot(settings, store) if settings.mode == "live" else None
         market = UexMarketplace(client, settings.uex_app_token, settings.send_mode,
                                 catalog_store=store) if bot else DemoMarketplace(store)
@@ -176,7 +178,9 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
             oldest = scans["uex_oldest_success_at"]
             pending = scans["uex_checked"] < scans["uex_accounts"]
             stale_scan = bool(oldest and now - oldest > 300)
+            translation = translator.diagnostics()
             degraded = (bool(scans["uex_errors"]) or scans["uex_quota"].get("paused_apps") or pending
+                        or translation["remaining_seconds"] > 0
                         or stale_scan or cleanup_error or backup_error
                         or (bot is not None and not connected) or recent_http_error
                         or (discord_http and discord_http.get("paused_until", 0) > now))
@@ -190,6 +194,7 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
             return {"schema_version": 1, "mode": settings.mode, "state": state,
                     "started_at": started_at, "updated_at": now, "discord_connected": connected,
                     "translator": settings.translator, "poll_interval_seconds": POLL_SECONDS,
+                    "translation": translation,
                     "discord_http": discord_http,
                     "cleanup_at": cleanup_at, "cleanup_error": cleanup_error,
                     "backup_at": backup_at, "backup_error": backup_error, **scans}

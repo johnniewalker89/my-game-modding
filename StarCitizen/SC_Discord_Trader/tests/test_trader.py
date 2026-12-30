@@ -15,6 +15,7 @@ import httpx
 
 from trader.app import create_app
 from trader.config import Settings
+from trader.discord_health import DiscordBackoff
 from trader.discord_bot import (ArchivedDealView, ConnectGuideView, ConversationPreferencesView, DealView,
                                 DealsView, OriginalView, PanelView, SentTranslationButton, TraderBot, chunks,
                                 trade_thread_name)
@@ -117,7 +118,6 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.translator.translate_incoming = AsyncMock(side_effect=[
             IncomingTranslation("Вы можете встретиться?", "fr"),
             IncomingTranslation("Ок"),
-            IncomingTranslation("Уже в игре", "ru"),
             IncomingTranslation("Можно оплатить сейчас?", "en"),
         ])
         for deal, sender, text in (
@@ -129,6 +129,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.market.add_message("demo-1", deal["external_id"], sender, text)
             await self.core.scan("demo-1", force=True)
         first = await self.core.reply("demo-1", french["id"], "fr", "Да")
+        self.assertEqual(self.translator.translate_incoming.await_count, 3)
         second = await self.core.reply("demo-1", english["id"], "en", "Да")
         self.assertEqual((first["translated"], second["translated"]), ("fr: Да", "en: Да"))
 
@@ -203,6 +204,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.core.scan("demo-1", force=True), 1)
         saved = self.store.get("message", stable_id(deal["id"], "incoming", first["id"]))
         self.assertEqual(saved["sender"], "DemoTrader")
+        self.assertEqual((saved["translated"], saved["show_original"]), ("", False))
         self.assertEqual(saved["status"], "delivered")
         self.assertTrue((await self.core.deal("demo-1", deal["id"]))["thread_id"])
         self.assertEqual(await self.core.scan("demo-1", force=True), 0)
@@ -587,8 +589,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.sink.restore.assert_not_awaited()
         self.assertTrue(self.store.get("deal", deal["id"])["paused"])
 
-    async def test_closed_final_translation_failure_retries_before_archive(self):
-        """Ошибка перевода финального ответа не делает архив окончательным до безопасной доставки."""
+    async def test_closed_final_translation_failure_delivers_original_before_archive(self):
+        """Финальный оригинал доставляется один раз до архива, в том числе при отказе перевода."""
         for closer in ("owner", "peer"):
             with self.subTest(closer=closer):
                 self.translator.fail = False
@@ -605,17 +607,20 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 archive_count = len(self.sink.archived)
                 self.translator.fail = True
                 with self.assertLogs("trader.service", level="WARNING") as logs:
-                    self.assertEqual(await self.core.scan("demo-1", force=True), 0)
+                    self.assertEqual(await self.core.scan("demo-1", force=True), 1)
                 self.assertIn("reason=translation_failed", " ".join(logs.output))
                 self.assertNotIn("Final", " ".join(logs.output))
                 saved = self.store.get("deal", deal["id"])
                 self.assertTrue(saved["own_closed"] or saved["peer_closed"])
-                self.assertFalse(saved.get("archived", False))
-                self.assertEqual(len(self.sink.archived), archive_count)
+                self.assertTrue(saved.get("archived", False))
+                self.assertEqual(len(self.sink.archived), archive_count + 1)
                 message_id = stable_id(deal["id"], "incoming", final["id"])
-                self.assertEqual(self.store.get("message", message_id)["status"], "translation_failed")
+                delivered = self.store.get("message", message_id)
+                self.assertTrue(delivered["translation_unavailable"])
+                self.assertEqual((delivered["original"], delivered["translated"], delivered["show_original"]),
+                                 ("Final", "", False))
                 self.translator.fail = False
-                self.assertEqual(await self.core.scan("demo-1"), 1)
+                self.assertEqual(await self.core.scan("demo-1"), 0)
                 self.assertEqual(self.store.get("message", message_id)["status"], "delivered")
                 self.assertTrue(self.store.get("deal", deal["id"])["archived"])
                 self.assertEqual(self.sink.events[-2:], [("incoming", deal["id"]), ("archive", deal["id"])])
@@ -743,6 +748,26 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             "id": "message", "sender": "Peer", "original": "Bonjour", "translated": "", "show_original": False,
         })
         thread.send.assert_awaited_once_with("**Входящее**\nBonjour", view=None)
+        await bot.incoming({"thread_id": "456", "account": "Owner"}, {
+            "id": "message", "sender": "Peer", "original": "你好", "translated": "", "show_original": False,
+            "translation_unavailable": True,
+        })
+        thread.send.assert_awaited_with("**Входящее · перевод недоступен**\n你好", view=None)
+
+    async def test_discord_rate_limit_safe_only_before_first_chunk(self):
+        """Отказ до первого фрагмента допускает повтор. Частичная доставка его исключает."""
+        bot = self.make_bot()
+        thread = SimpleNamespace(send=AsyncMock(side_effect=[discord.RateLimited(90),
+                                 SimpleNamespace(id=1), discord.RateLimited(90)]))
+        bot.fetch_channel = AsyncMock(return_value=thread)
+        deal = {"thread_id": "456", "account": "Owner"}
+        message = {"id": "message", "sender": "Peer", "original": "你好" * 1500,
+                   "translated": "", "show_original": False}
+        with self.assertRaises(DiscordBackoff):
+            await bot.incoming(deal, message)
+        with self.assertRaisesRegex(RuntimeError, "Частичная доставка"):
+            await bot.incoming(deal, message)
+        self.assertEqual(thread.send.await_count, 3)
 
     async def test_preferences_view_disables_language_control_until_translation_is_enabled(self):
         """Выключение перевода блокирует вторую кнопку, сохраняя выбор пользователя."""

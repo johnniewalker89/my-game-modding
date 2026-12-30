@@ -1,6 +1,7 @@
 """Настройки одного локального экземпляра сервиса."""
 
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import time
 from pathlib import Path
@@ -25,6 +26,8 @@ class Settings:
     azure_region: str = ""
     groq_key: str = field(default="", repr=False)
     groq_model: str = "openai/gpt-oss-120b"
+    cloudflare_account_id: str = field(default="", repr=False)
+    cloudflare_api_token: str = field(default="", repr=False)
     hosting_reminder_user_id: int = 0
     hosting_reminder_url: str = ""
     backup_time: str = ""
@@ -48,13 +51,15 @@ class Settings:
             azure_region=os.getenv("TRADER_AZURE_REGION", ""),
             groq_key=os.getenv("TRADER_GROQ_API_KEY", ""),
             groq_model=os.getenv("TRADER_GROQ_MODEL", "openai/gpt-oss-120b"),
+            cloudflare_account_id=os.getenv("TRADER_CLOUDFLARE_ACCOUNT_ID", "").strip(),
+            cloudflare_api_token=os.getenv("TRADER_CLOUDFLARE_API_TOKEN", "").strip(),
             hosting_reminder_user_id=int(os.getenv("TRADER_HOSTING_REMINDER_USER_ID") or 0),
             hosting_reminder_url=os.getenv("TRADER_HOSTING_REMINDER_URL", ""),
             backup_time=os.getenv("TRADER_BACKUP_TIME", ""),
         )
         if settings.mode not in {"demo", "live"}:
             raise ValueError("TRADER_MODE должен быть demo или live")
-        if settings.translator not in {"libretranslate", "azure", "groq"}:
+        if settings.translator not in {"libretranslate", "azure", "groq", "cloudflare"}:
             raise ValueError("Неизвестный переводчик")
         if settings.send_mode not in {"test", "production"}:
             raise ValueError("TRADER_UEX_SEND_MODE должен быть test или production")
@@ -69,6 +74,11 @@ class Settings:
             raise ValueError("Для Azure нужен TRADER_AZURE_KEY")
         if settings.translator == "groq" and not (settings.groq_key and settings.groq_model):
             raise ValueError("Для Groq нужны TRADER_GROQ_API_KEY и TRADER_GROQ_MODEL")
+        if settings.translator == "cloudflare" and not (
+            re.fullmatch(r"[a-fA-F0-9]{32}", settings.cloudflare_account_id)
+            and re.fullmatch(r"[!-~]+", settings.cloudflare_api_token)
+        ):
+            raise ValueError("Для Workers AI нужны TRADER_CLOUDFLARE_ACCOUNT_ID и TRADER_CLOUDFLARE_API_TOKEN")
         if bool(settings.hosting_reminder_user_id) != bool(settings.hosting_reminder_url):
             raise ValueError("Для напоминания нужны TRADER_HOSTING_REMINDER_USER_ID и TRADER_HOSTING_REMINDER_URL")
         if settings.backup_time:

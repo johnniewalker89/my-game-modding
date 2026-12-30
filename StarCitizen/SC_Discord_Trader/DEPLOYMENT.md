@@ -114,7 +114,16 @@ docker compose logs --tail 50 bot
 - **LibreTranslate:** в `.env` задай `TRADER_TRANSLATOR=libretranslate`.
   Запуск всей группы: `docker compose --profile local-translation up -d --build`,
   остановка: `docker compose --profile local-translation stop`.
-  Первый запуск скачивает модели EN/RU. При переходе на Groq останови `translator`.
+  Первый запуск скачивает модели EN/RU. При переходе на облако останови `translator`.
+- **Cloudflare Workers AI** использует `TRADER_TRANSLATOR=cloudflare`,
+  `TRADER_CLOUDFLARE_ACCOUNT_ID` и `TRADER_CLOUDFLARE_API_TOKEN` для
+  `@cf/openai/gpt-oss-120b`. Права Workers AI Read и Edit для одного аккаунта.
+- **Groq** использует `TRADER_TRANSLATOR=groq`, `TRADER_GROQ_API_KEY` и
+  `TRADER_GROQ_MODEL=openai/gpt-oss-120b`. Автоматической смены поставщика нет.
+  При сетевых сбоях и HTTP 500/502/503/504 у перевода до пяти повторов в пределах
+  пяти секунд на все попытки. При 429 общая пауза сохраняется в базе по Retry-After.
+  Показатели `translation` в статусе отражают попытки с момента запуска,
+  остаток паузы и Neurons по полученным ответам Workers AI. Это не счёт провайдера.
 - **Azure:** задай `TRADER_TRANSLATOR=azure`, `TRADER_AZURE_KEY` и при необходимости
   `TRADER_AZURE_REGION`; запуск как обычно.
 - **HTTP-стенд:** `docker compose -f compose.yaml -f compose.http.yaml up -d bot`.

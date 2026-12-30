@@ -696,6 +696,7 @@ class TraderBot(discord.Client):
         self._thread_name_failures: dict[int, tuple[str, str, float]] = {}
         self._outgoing_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self._panel_lock = asyncio.Lock()
+        self._thread_create_lock = asyncio.Lock()
         self._panel_ready_attempted = False
         self.status_provider: Callable[[], dict[str, Any]] | None = None
         self._hosting_reminder = None
@@ -1254,8 +1255,9 @@ class TraderBot(discord.Client):
             if active:
                 await self._refresh_thread_name(thread, deal)
         else:
-            thread = await parent.create_thread(name=trade_thread_name(deal), type=discord.ChannelType.private_thread,
-                                                invitable=False, auto_archive_duration=1440)
+            async with self._thread_create_lock:
+                thread = await parent.create_thread(name=trade_thread_name(deal), type=discord.ChannelType.private_thread,
+                                                    invitable=False, auto_archive_duration=1440)
             deal["thread_id"] = str(thread.id)
             self.store.put("deal", deal)
             active = True
@@ -1313,16 +1315,27 @@ class TraderBot(discord.Client):
 
     async def incoming(self, deal: dict[str, Any], message: dict[str, Any]) -> str:
         """Отправляет message в уже подготовленную сервисом ветку deal, сохраняя авторство и оригинал."""
-        thread = await self.fetch_channel(int(deal["thread_id"]))
         sent = []
         show_original = message.get("show_original", True)
         heading = "Входящее · перевод на русский" if show_original else "Входящее"
         if message.get("sender") == deal["account"]:
             heading = "Вы · сообщение с UEX"
+        elif message.get("translation_unavailable"):
+            heading = "Входящее · перевод недоступен"
         text = message["translated"] or message["original"]
-        for index, piece in enumerate(chunks(f"**{heading}**\n" + text)):
-            view = OriginalView(self, message["id"]) if index == 0 and show_original else None
-            sent.append(await thread.send(piece, view=view))
+        try:
+            thread = await self.fetch_channel(int(deal["thread_id"]))
+            for index, piece in enumerate(chunks(f"**{heading}**\n" + text)):
+                view = OriginalView(self, message["id"]) if index == 0 and show_original else None
+                sent.append(await thread.send(piece, view=view))
+        except (DiscordBackoff, discord.RateLimited, discord.HTTPException) as exc:
+            if sent:
+                raise RuntimeError("Частичная доставка в Discord") from exc
+            if isinstance(exc, discord.HTTPException):
+                if exc.status != 429:
+                    raise
+                raise DiscordBackoff(retry_seconds(exc.response.headers) or 60) from None
+            raise DiscordBackoff(exc.retry_after) from None
         return str(sent[0].id)
 
     async def archive(self, deal: dict[str, Any], *, locked: bool = True) -> None:

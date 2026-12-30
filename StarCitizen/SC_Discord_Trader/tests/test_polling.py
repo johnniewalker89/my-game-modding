@@ -7,13 +7,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import discord
 import httpx
 
 from trader.marketplace import MarketError, UexMarketplace
 from trader.polling import LivePolling
 from trader.service import DemoSink, TraderService, stable_id
 from trader.store import Store, Vault
-from trader.translation import IncomingTranslation
+from trader.translation import IncomingTranslation, TranslationError
 
 
 class PollingTests(unittest.IsolatedAsyncioTestCase):
@@ -78,6 +79,88 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
         """Ждёт окончания заданий только текущего списка."""
         work = self.polling.queues["demo-1"]
         await asyncio.wait_for(asyncio.gather(*work.workers.values()), 2)
+
+    async def test_mirrored_deal_owner_never_translates_or_reposts_after_thread_limit(self):
+        """На обеих сторонах одной сделки только собеседник расходует один перевод."""
+        self.add_message()
+        self.history["1"][0].update(user_username="demo-1", message="还有货吗？")
+        await self.service.scan("demo-2")
+        account = await self.service.account("demo-2")
+        original_thread = self.sink.thread
+
+        async def open_thread(deal):
+            if deal["owner_id"] == "demo-1":
+                raise discord.RateLimited(240)
+            return await original_thread(deal)
+
+        self.sink.thread = AsyncMock(side_effect=open_thread)
+        check, = self.service._plan(account, [dict(self.row, is_listing_advertiser=False,
+                                                 advertiser_username="demo-1")], False)
+        await asyncio.gather(self.service.sync_deal(account, check), self.service.scan("demo-1"))
+        await self.drain()
+        for _ in range(5):
+            await self.service.scan("demo-1")
+            await self.drain()
+        self.assertEqual(self.sink.thread.await_count, 2)
+        self.sink.incoming.assert_awaited_once()
+        self.assertEqual(self.sink.incoming.await_args.args[1]["owner_id"], "demo-2")
+        deal = self.store.get("deal", self.key)
+        self.assertGreater(deal["discord_retry_at"], time.time() + 230)
+        self.assertTrue(deal["sync_pending"])
+        self.sink.thread.side_effect = original_thread
+        self.store.put("deal", dict(deal, discord_retry_at=time.time() - 1))
+        await self.service.scan("demo-1")
+        await self.drain()
+        self.service.translator.translate_incoming.assert_awaited_once()
+        own = self.sink.incoming.await_args.args[1]
+        self.assertEqual((own["owner_id"], own["original"], own["translated"], own["show_original"]),
+                         ("demo-1", "还有货吗？", "", False))
+        self.assertFalse(any(call[0] == "POST" for call in self.calls))
+        self.assertNotIn("discord_retry_at", self.store.get("deal", self.key))
+
+    async def test_cached_translation_survives_discord_pause_and_restart(self):
+        """Сбой создания ветки сохраняет язык, таймер и готовый перевод. Сосед не ждёт."""
+        self.add_message()
+        self.service.translator.translate_incoming.return_value = IncomingTranslation("Есть в наличии?", "zh")
+        self.sink.thread = AsyncMock(side_effect=[discord.RateLimited(200), "2", "1"])
+        await self.service.scan("demo-1")
+        await self.drain()
+        self.rows.append(dict(self.row, id=2))
+        self.add_message(deal=2)
+        await self.service.scan("demo-1")
+        await self.drain()
+        self.sink.incoming.assert_awaited_once()
+        self.assertEqual(self.sink.incoming.await_args.args[0]["external_id"], "2")
+        service = TraderService(self.store, self.service.vault, self.market, self.service.translator, self.sink)
+        self.assertEqual(await service.scan("demo-1", force=True), 0)
+        deal = self.store.get("deal", self.key)
+        self.store.put("deal", dict(deal, discord_retry_at=0))
+        self.assertEqual(await service.scan("demo-1"), 1)
+        self.assertEqual(self.store.get("deal", self.key)["peer_language"], "zh")
+        self.assertEqual(service.translator.translate_incoming.await_count, 2)
+        self.assertEqual(await service.scan("demo-1", force=True), 0)
+        self.assertEqual(self.sink.incoming.await_count, 2)
+
+    async def test_failed_legacy_incoming_recovers_only_once_even_during_outage(self):
+        """Новая версия подхватывает недоставленное из 0.1.10 без нового события UEX."""
+        self.add_message()
+        item = self.history["1"][0]
+        deal = self.store.get("deal", self.key)
+        self.store.put("deal", dict(deal, modified=item["date_added"], checked_at=time.time()))
+        msg = stable_id(self.key, "incoming", "1")
+        self.store.put("message", dict(id=msg, owner_id="demo-1", deal_id=self.key, source="incoming",
+                                       external_id="1", status="translation_failed", original=item["message"],
+                                       translated="", created_at=item["date_added"]))
+        service = TraderService(self.store, self.service.vault, self.market, self.service.translator, self.sink)
+        service.translator.translate_incoming.side_effect = TranslationError()
+        self.assertEqual(await service.scan("demo-1"), 1)
+        record = self.store.get("message", msg)
+        self.assertEqual((record["status"], record["translated"], record["show_original"]),
+                         ("delivered", "", False))
+        self.assertTrue(record["translation_unavailable"])
+        service.translator.translate_incoming.side_effect = AssertionError("уже доставлено")
+        self.assertEqual(await service.scan("demo-1", force=True), 0)
+        self.sink.incoming.assert_awaited_once()
 
     async def test_slow_list_does_not_block_another_account_or_overlap_itself(self):
         """Три такта не размножают медленный запрос, сосед продолжает получать списки."""

@@ -10,7 +10,7 @@ When redistributing an image or a dependency bundle, preserve the applicable
 third-party notices from those distributions as well as this project's license.
 
 The optional LibreTranslate container and its Argos models are separate
-third-party components under their respective licenses. Groq and Azure are
+third-party components under their respective licenses. Cloudflare Workers AI, Groq and Azure are
 external translation services. Model weights are not shipped by this project;
 using a hosted model does not transfer rights to the model into this project.
 

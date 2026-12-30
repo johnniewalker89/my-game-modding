@@ -9,8 +9,12 @@ from typing import Any
 
 import httpx
 
+from trader.store import Store
+from trader.translation_http import TranslationHTTP, TranslationPaused
+
 LOGGER = logging.getLogger(__name__)
 
+CLOUDFLARE_MODEL = "@cf/openai/gpt-oss-120b"
 GROQ_TRANSLATION_PROMPT = (
     "Translate Star Citizen marketplace messages from source_language to target_language. "
     "Follow the response schema, without explanations. "
@@ -74,24 +78,33 @@ class Translator:
 
     def __init__(self, client: httpx.AsyncClient, provider: str, url: str,
                  azure_key: str = "", azure_region: str = "", *,
-                 groq_key: str = "", groq_model: str = "openai/gpt-oss-120b"):
+                 groq_key: str = "", groq_model: str = "openai/gpt-oss-120b",
+                 cloudflare_account_id: str = "", cloudflare_api_token: str = "", store: Store | None = None):
         """Настраивает клиент и провайдера; ключи нужны только соответствующему облачному сервису."""
-        self.client = client
         self.provider = provider
         self.url = url.rstrip("/")
         self.azure_key = azure_key
         self.azure_region = azure_region
         self.groq_key, self.groq_model = groq_key, groq_model
+        self.cloudflare_account_id, self.cloudflare_api_token = cloudflare_account_id, cloudflare_api_token
+        self.llm = provider in {"groq", "cloudflare"}
+        self.model = CLOUDFLARE_MODEL if provider == "cloudflare" else groq_model if self.llm else None
+        self.http = TranslationHTTP(client, f"{provider}/{self.model or ''}", store)
+        self.neurons = 0.0
+
+    def diagnostics(self) -> dict:
+        """Показывает расход успешных ответов Workers AI с запуска и общую паузу."""
+        return {**self.http.diagnostics(), "model": self.model, "neurons": round(self.neurons, 3)}
 
     async def translate(self, text: str, source: str, target: str,
                         protected: tuple[str, ...] = (), *, context: dict[str, Any] | None = None) -> str:
-        """Переводит text, защищая имена, числа и обозначения; context уточняет сделку для Groq."""
+        """Переводит text и защищает имена, числа и обозначения. context уточняет сделку."""
         return (await self._translate(text, source, target, protected, context)).text
 
     async def translate_incoming(self, text: str, protected: tuple[str, ...] = (), *,
                                  context: dict[str, Any] | None = None) -> IncomingTranslation:
-        """Переводит реплику на русский. Groq определяет язык в том же запросе."""
-        source = "auto" if self.provider == "groq" else "en"
+        """Переводит на русский. Workers AI и Groq определяют язык в том же запросе."""
+        source = "auto" if self.llm else "en"
         return await self._translate(text, source, "ru", protected, context)
 
     async def _translate(self, text: str, source: str, target: str,
@@ -100,17 +113,23 @@ class Translator:
         literals = sorted({p for p in protected if p}, key=len, reverse=True)
         pattern = "|".join(re.escape(p) for p in literals)
         numbers = re.compile(r"[+-]?\d+(?:[.,:\u00a0 ]\d+)*")
-        units = r"\b(?:aUEC|UEC|SCU|USD|EUR)\b"
+        units = r"(?<![A-Za-z0-9_])(?:aUEC|UEC|SCU|USD|EUR)(?![A-Za-z0-9_])"
         token_patterns = [pattern, units] if pattern else [units]
-        if self.provider == "groq":
+        if self.llm:
             # Обозначение защищаем целиком: отдельный маркер цифры оставляет
             # буквы локации/модели доступными для случайного изменения переводчиком.
-            token_patterns.append(r"\b(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*\b")
+            token_patterns.append(r"(?<![A-Za-z0-9_])(?=[A-Za-z0-9_-]*[A-Za-z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*(?![A-Za-z0-9_])")
             token_patterns.append(numbers.pattern)
+        # Одно значение «30,000 aUEC» проще сохранить целиком, особенно в китайском.
+        if self.provider == "cloudflare":
+            amount = rf"{numbers.pattern}[ \t]+{units}"
+            if pattern:
+                amount += rf"(?:[ \t]+(?:{pattern}))?"
+            token_patterns.insert(0, amount)
         tokens = re.compile("|".join(token_patterns), re.IGNORECASE)
         if not re.search(r"[^\W\d_]", numbers.sub("", tokens.sub("", text))):
             return IncomingTranslation(text)
-        # Переводим фразу целиком. Groq получает значения чисел в карте маркеров:
+        # Переводим фразу целиком. Модель получает значения чисел в карте маркеров:
         # это сохраняет смысл количества/цены и не позволяет заменить цифры словами.
         # Провайдерам без такой карты оставляем числа в тексте и сверяем результат.
         prefix = "ZXQ"
@@ -125,11 +144,11 @@ class Translator:
 
         # Сначала защищаем точные названия и ники: ник WTB тоже может существовать.
         masked = tokens.sub(mask, text)
-        fragments = [masked if self.provider == "groq" else expand_trade_terms(masked, source)]
+        fragments = [masked if self.llm else expand_trade_terms(masked, source)]
         language = None
         try:
-            if self.provider == "groq":
-                translated = await self._groq_translate(fragments[0], source, target, context, protected_values)
+            if self.llm:
+                translated = await self._chat_translate(fragments[0], source, target, context, protected_values)
                 translations = [translated.text]
                 language = translated.language
             elif self.provider == "azure":
@@ -137,7 +156,7 @@ class Translator:
                            "X-ClientTraceId": str(uuid.uuid4())}
                 if self.azure_region:
                     headers["Ocp-Apim-Subscription-Region"] = self.azure_region
-                response = await self.client.post(
+                response = await self.http.post(
                     "https://api.cognitive.microsofttranslator.com/translate",
                     params={"api-version": "3.0", "from": source, "to": target},
                     headers=headers, json=[{"Text": item} for item in fragments],
@@ -145,7 +164,7 @@ class Translator:
                 response.raise_for_status()
                 translations = [item["translations"][0]["text"] for item in response.json()]
             else:
-                response = await self.client.post(
+                response = await self.http.post(
                     f"{self.url}/translate",
                     json={"q": fragments, "source": source, "target": target, "format": "text"},
                 )
@@ -153,7 +172,9 @@ class Translator:
                 translations = response.json()["translatedText"]
                 if isinstance(translations, str):
                     translations = [translations]
-        except (httpx.HTTPError, KeyError, ValueError, TypeError, IndexError) as exc:
+        except TranslationPaused:
+            raise TranslationError(code="provider_error") from None
+        except (httpx.HTTPError, TimeoutError, KeyError, ValueError, TypeError, IndexError) as exc:
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
             code = None
             if self.provider == "groq" and isinstance(exc, httpx.HTTPStatusError):
@@ -165,8 +186,8 @@ class Translator:
                     pass
             LOGGER.warning("Переводчик недоступен provider=%s http=%s error_type=%s code=%s model=%s",
                            self.provider, status, type(exc).__name__, code,
-                           self.groq_model if self.provider == "groq" else None)
-            raise TranslationError("Перевод недоступен; исходящий текст не отправлен", code="provider_error") from exc
+                           self.model)
+            raise TranslationError("Перевод недоступен; исходящий текст не отправлен", code="provider_error") from None
         if not isinstance(translations, list) or len(translations) != 1 or not all(
             isinstance(t, str) and t.strip() for t in translations
         ):
@@ -176,6 +197,9 @@ class Translator:
         for marker, value in protected_values:
             if result.count(marker) != 1:
                 raise TranslationError("Переводчик изменил защищённые значения; сообщение не отправлено", code="protected_values_changed")
+            if target == "zh" and re.search(r"\b(?:aUEC|UEC|USD|EUR)\b", value, re.I):
+                if re.search(re.escape(marker) + r"\s*的价格(?:为|是)", result):
+                    raise TranslationError(code="protected_values_changed")
             positions.append(result.index(marker))
         def without_markers(value: str) -> str:
             for marker, _ in protected_values:
@@ -199,11 +223,12 @@ class Translator:
             result = result.replace(marker, value)
         if language:
             words = re.findall(r"[^\W\d_]+", tokens.sub(" ", text))
-            if sum(map(len, words)) < 6 or (len(words) == 1 and len(words[0]) < 7):
+            han = language == "zh" and len(re.findall(r"[\u3400-\u9fff]", tokens.sub(" ", text))) >= 2
+            if not han and (sum(map(len, words)) < 6 or (len(words) == 1 and len(words[0]) < 7)):
                 language = None
         return IncomingTranslation(result, language)
 
-    async def _groq_translate(self, text: str, source: str, target: str,
+    async def _chat_translate(self, text: str, source: str, target: str,
                               context: dict[str, Any] | None,
                               protected_values: list[tuple[str, str]]) -> IncomingTranslation:
         """Переводит text с данными context и значениями маркеров protected_values для смысла фразы."""
@@ -212,11 +237,21 @@ class Translator:
         if source == "auto":
             prompt = f"{prompt} {GROQ_LANGUAGE_PROMPT}"
             properties["source_language"] = {"type": "string"}
-        response = await self.client.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {self.groq_key}"},
-            json={"model": self.groq_model, "temperature": 0, "reasoning_effort": "low",
-                  "max_completion_tokens": 2048,
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        token, limit = self.groq_key, "max_completion_tokens"
+        if self.provider == "cloudflare":
+            url = f"https://api.cloudflare.com/client/v4/accounts/{self.cloudflare_account_id}/ai/v1/chat/completions"
+            token, limit = self.cloudflare_api_token, "max_tokens"
+            prompt += " Return only a JSON object with string fields " + ", ".join(properties) + "."
+            if target == "zh":
+                prompt += (" Use Simplified Chinese. For 'Цена <price> за <goods>' use '价格为 <price>，对应 <goods>'."
+                           " For 'Куплю <goods> по <price> за <unit>' use '我要买 <goods>，单价 <price> / <unit>'."
+                           " Write goods first if they come first in the source, then price, then unit."
+                           " Never write '<price> 的价格为 <goods>'. Preserve units inside their placeholders.")
+        response = await self.http.post(
+            url, headers={"Authorization": f"Bearer {token}"},
+            json={"model": self.model, "temperature": 0, "reasoning_effort": "low",
+                  limit: 2048,
                   "messages": [
                       {"role": "system", "content": prompt},
                       {"role": "user", "content": json.dumps({"source_language": source,
@@ -228,11 +263,17 @@ class Translator:
                           "required": list(properties), "additionalProperties": False}}}},
         )
         response.raise_for_status()
-        choice = response.json()["choices"][0]
+        payload = response.json()
+        choice = payload["choices"][0]
+        usage = payload.get("usage")
+        if self.provider == "cloudflare" and isinstance(usage, dict) and isinstance(usage.get("neurons"), (float, int)):
+            self.neurons += usage["neurons"]
         if not isinstance(choice, dict) or choice.get("finish_reason") != "stop":
             code = "output_truncated" if isinstance(choice, dict) and choice.get("finish_reason") == "length" else "incomplete_completion"
             raise TranslationError("Переводчик не закончил ответ; сообщение не отправлено", code=code)
         result = json.loads(choice["message"]["content"])
+        if not isinstance(result, dict):
+            raise TranslationError(code="incomplete_result")
         translation = result["translation"]
         language = result.get("source_language") if source == "auto" else None
         if not isinstance(language, str) or not re.fullmatch(r"[a-z]{2}", language) or language in {"xx", "zz"}:

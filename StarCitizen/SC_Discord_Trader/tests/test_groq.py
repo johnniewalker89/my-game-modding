@@ -160,8 +160,9 @@ class GroqTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("WTBman", result)
         self.assertIn("ты сказал, что продаёшь", result)
 
-    async def test_provider_failure_has_no_retry_or_local_fallback(self):
-        """Отказ ключа, лимит, сбой сервера и таймаут не запускают повтор или другой переводчик."""
+    @patch("trader.translation_http.asyncio.sleep")
+    async def test_provider_retries_only_transient_errors_without_local_fallback(self, sleep):
+        """Повторы только на временные сбои, без автоматической замены поставщика."""
         for failure in (401, 429, 503, "timeout"):
             with self.subTest(failure=failure):
                 requests = []
@@ -177,8 +178,8 @@ class GroqTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(TranslationError):
                         await Translator(client, "groq", "http://unused", groq_key="test-key").translate(
                             "Привет" if failure == "timeout" else "Товар ещё доступен?", "ru", "en")
-                self.assertEqual(len(requests), 1)
-                self.assertEqual(requests[0].url.host, "api.groq.com")
+                self.assertEqual(len(requests), 6 if failure in {503, "timeout"} else 1)
+                self.assertEqual({r.url.host for r in requests}, {"api.groq.com"})
 
     async def test_invalid_truncated_or_damaged_output_is_not_a_translation(self):
         """Обрезанный ответ, испорченные числа и маркеры не попадают в отправку UEX."""
