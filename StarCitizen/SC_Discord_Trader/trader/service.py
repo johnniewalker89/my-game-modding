@@ -78,6 +78,14 @@ def owner_trade_type(advertiser: bool, operation: str | None) -> str | None:
 
 
 @dataclass(frozen=True)
+class ConversationPreferences:
+    """Личные настройки перевода переписки для одного участника Discord."""
+
+    translation_enabled: bool = True
+    reply_in_peer_language: bool = True
+
+
+@dataclass(frozen=True)
 class AccountActivity:
     """Сводка использования бота одним участником Discord."""
 
@@ -129,6 +137,25 @@ class TraderService:
         if isinstance(self.market, UexMarketplace):
             return self.market.for_app_token(self.vault.decrypt(account["app_token"]))
         return self.market
+
+    def conversation_preferences(self, owner_id: str) -> ConversationPreferences:
+        """Читает параметры участника owner_id. Для новых участников оба включены."""
+        record = self.store.get("conversation_preferences", owner_id) or {}
+        return ConversationPreferences(record.get("translation_enabled", True),
+                                       record.get("reply_in_peer_language", True))
+
+    def set_conversation_preferences(self, owner_id: str, *, translation_enabled: bool | None = None,
+                                     reply_in_peer_language: bool | None = None) -> None:
+        """Сохраняет переданный параметр участника Discord, сохраняя значение второго."""
+        current = self.conversation_preferences(owner_id)
+        enabled = current.translation_enabled if translation_enabled is None else translation_enabled
+        use_peer_language = current.reply_in_peer_language
+        if enabled and reply_in_peer_language is not None:
+            use_peer_language = reply_in_peer_language
+        self.store.put("conversation_preferences", {
+            "id": owner_id, "owner_id": owner_id, "translation_enabled": enabled,
+            "reply_in_peer_language": use_peer_language,
+        })
 
     async def connect(self, owner_id: str, secret: str, app_token: str = "") -> str:
         """Проверяет и шифрует оба заново введённых ключа, сохраняя историю того же аккаунта."""
@@ -420,16 +447,22 @@ class TraderService:
         if recover_own:
             record["status"] = "pending"
             self.store.put("message", record)
-        try:
-            record["translated"] = await self.translator.translate(
-                record["original"], "en", "ru", (deal["title"], deal["peer"]),
-                context={"item": deal["title"], "quality": deal.get("quality"),
-                         "player_action": deal.get("trade_type")})
-        except TranslationError as exc:
-            record["status"] = "translation_failed"
-            self.store.put("message", record)
-            LOGGER.warning("Перевод входящего недоступен message=%s reason=%s", record["id"], exc.code)
-            return 0
+        language = None
+        record["translated"] = ""
+        if self.conversation_preferences(account["owner_id"]).translation_enabled:
+            try:
+                translated = await self.translator.translate_incoming(
+                    record["original"], (deal["title"], deal["peer"]),
+                    context={"item": deal["title"], "quality": deal.get("quality"),
+                             "player_action": deal.get("trade_type")})
+            except TranslationError as exc:
+                record["status"] = "translation_failed"
+                self.store.put("message", record)
+                LOGGER.warning("Перевод входящего недоступен message=%s reason=%s", record["id"], exc.code)
+                return 0
+            record["translated"] = translated.text
+            language = translated.language
+        record["show_original"] = bool(record["translated"] and record["translated"] != record["original"])
         current = await self.account(account["owner_id"])
         if current["username"] != deal["account"]:
             raise PermissionError("Подключён другой аккаунт UEX")
@@ -447,11 +480,16 @@ class TraderService:
             raise
         record["status"] = "delivered"
         self.store.put("message", record)
+        language_order = (remote.get("date_added", 0), str(remote["id"]))
+        if language and not from_self and language_order > tuple(deal.get("peer_language_order", ())):
+            deal["peer_language"] = language
+            deal["peer_language_order"] = list(language_order)
+            self.store.put("deal", deal)
         LOGGER.info("Входящее доставлено deal=%s message=%s", deal["id"], record["id"])
         return 1
 
     async def reply(self, owner_id: str, deal_id: str, external_id: str, text: str) -> dict[str, Any]:
-        """Переводит русский ответ и выполняет одну отправку, сохраняя неопределённый исход."""
+        """Отправляет text в сделку с настройками owner_id и сохраняет исход отправки."""
         if not text.strip() or len(text) > 2000:
             raise ValueError("Ответ должен содержать от 1 до 2000 символов")
         async with self._deal_locks.setdefault(deal_id, asyncio.Lock()):
@@ -466,17 +504,20 @@ class TraderService:
                       "source": "outgoing", "external_id": external_id, "original": text,
                       "translated": "", "created_at": time.time(), "status": "pending"}
             self.store.put("message", record, new_only=True)
+            preferences = self.conversation_preferences(owner_id)
+            target = deal.get("peer_language", "en") if preferences.reply_in_peer_language else "en"
             try:
-                record["translated"] = await self.translator.translate(text, "ru", "en",
-                    (deal["title"], deal["peer"]), context={"item": deal["title"],
-                    "quality": deal.get("quality"), "player_action": deal.get("trade_type")})
+                if preferences.translation_enabled and target != "ru":
+                    record["translated"] = await self.translator.translate(text, "ru", target,
+                        (deal["title"], deal["peer"]), context={"item": deal["title"],
+                        "quality": deal.get("quality"), "player_action": deal.get("trade_type")})
                 account = await self.account(owner_id)
                 if account["username"] != deal["account"]:
                     raise PermissionError("Подключён другой аккаунт UEX")
                 record["status"] = "sending"
                 self.store.put("message", record)
                 record["remote_id"] = await self.market_for(account).send(account, self.vault.decrypt(account["secret"]),
-                                                              deal["external_id"], record["translated"])
+                    deal["external_id"], record["translated"] or record["original"])
             except TranslationError as exc:
                 record["status"] = "translation_failed"
                 record["error"] = exc.code

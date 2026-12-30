@@ -23,6 +23,40 @@ def completion(text, finish_reason="stop"):
 class GroqTests(unittest.IsolatedAsyncioTestCase):
     """Проверяет настоящий адаптер и общие проверки защищённых значений."""
 
+    async def test_groq_detects_incoming_language_in_the_translation_request(self):
+        """Адаптер читает язык и перевод из одного ответа и сохраняет защищённую цену."""
+        requests = []
+
+        def respond(request):
+            """Возвращает язык и защищённый числовой фрагмент из одного запроса."""
+            data = json.loads(request.content)
+            requests.append(data)
+            prompt = data["response_format"]["json_schema"]["schema"]
+            self.assertEqual(set(prompt["required"]), {"translation", "source_language"})
+            msg = json.loads(data["messages"][-1]["content"])
+            self.assertEqual((msg["source_language"], msg["target_language"]), ("auto", "ru"))
+            marker, = msg["placeholders"]
+            reply = completion("")
+            reply["choices"][0]["message"]["content"] = json.dumps({
+                "translation": f"Добрый день, цена {marker}?", "source_language": "fr",
+            })
+            return httpx.Response(200, json=reply)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            result = await Translator(client, "groq", "", groq_key="fixture").translate_incoming(
+                "Bonjour, le prix est 500 ?")
+        self.assertEqual((result.text, result.language), ("Добрый день, цена 500?", "fr"))
+        self.assertEqual(len(requests), 1)
+
+    async def test_short_incoming_does_not_confirm_a_language(self):
+        """Неоднозначное короткое сообщение не обновляет язык сделки."""
+        reply = completion("")
+        reply["choices"][0]["message"]["content"] = json.dumps({"translation": "Ок", "source_language": "en"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=reply))) as client:
+            result = await Translator(client, "groq", "", groq_key="fixture").translate_incoming("OK")
+        self.assertEqual(result.text, "Ок")
+        self.assertIsNone(result.language)
+
     async def test_alphanumeric_locations_and_model_names_are_protected_whole(self):
         """Буквы, дефисы и цифры обозначения защищаются одним маркером, а не раздельно."""
         def respond(request):

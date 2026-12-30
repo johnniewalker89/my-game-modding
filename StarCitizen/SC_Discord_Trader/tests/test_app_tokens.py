@@ -15,6 +15,7 @@ from trader.discord_bot import ConnectModal
 from trader.marketplace import MarketError, UexMarketplace
 from trader.service import DemoSink, TraderService
 from trader.store import Store, Vault
+from trader.translation import IncomingTranslation
 
 
 class AppTokenTests(unittest.IsolatedAsyncioTestCase):
@@ -29,7 +30,10 @@ class AppTokenTests(unittest.IsolatedAsyncioTestCase):
         self.failing_app = None
         self.client = httpx.AsyncClient(transport=httpx.MockTransport(self.respond))
         self.market = UexMarketplace(self.client, "service-app", "test", interval=0)
-        translator = SimpleNamespace(translate=AsyncMock(side_effect=lambda text, *args, **_kwargs: "translated " + text))
+        translator = SimpleNamespace(
+            translate=AsyncMock(side_effect=lambda text, *args, **_kwargs: "translated " + text),
+            translate_incoming=AsyncMock(side_effect=lambda text, *args, **_kwargs: IncomingTranslation("translated " + text)),
+        )
         self.core = TraderService(self.store, self.vault, self.market, translator, DemoSink())
 
     async def asyncTearDown(self):

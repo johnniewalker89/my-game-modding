@@ -45,7 +45,8 @@ def panel_text(send_mode: str) -> str:
             "**Отключить UEX** — отключить свой аккаунт.\n"
             "**Мои сделки** — открыть свои переписки.\n"
             "**Найти товар** — посмотреть продажи на UEX.\n"
-            "**Объявления** — создать или удалить своё объявление.\n\n"
+            "**Объявления** — создать или удалить своё объявление.\n"
+            "**Настройки** — перевод переписки.\n\n"
             "Чтобы вернуть панель, введи **/меню**.")
     if send_mode == "test":
         text += "\n\nОтветы собеседникам на UEX пока отключены."
@@ -224,6 +225,50 @@ class PanelView(EphemeralView):
         """Открывает личный мастер объявлений после проверки подключения."""
         await self.bot.show_listings(interaction)
 
+    @discord.ui.button(label="Настройки", custom_id="scdt:settings", row=2)
+    async def settings_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Открывает настройки участника, который нажал кнопку."""
+        await self.bot.show_conversation_preferences(interaction)
+
+
+class ConversationPreferencesView(EphemeralView):
+    """Личные переключатели перевода в торговых ветках."""
+
+    def __init__(self, bot: "TraderBot", owner_id: str):
+        """Показывает настройки Discord-пользователя owner_id."""
+        super().__init__()
+        self.bot, self.owner_id = bot, owner_id
+        preferences = bot.service.conversation_preferences(owner_id)
+        self.translation_enabled = preferences.translation_enabled
+        self.reply_in_peer_language = preferences.reply_in_peer_language
+        self.toggle_translation.label = f"Перевод: {'вкл' if self.translation_enabled else 'выкл'}"
+        self.toggle_language.label = f"Язык собеседника: {'вкл' if self.reply_in_peer_language else 'выкл'}"
+        self.toggle_language.disabled = not self.translation_enabled
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Разрешает менять параметры только владельцу окна с нужной ролью."""
+        if str(interaction.user.id) != self.owner_id or not self.bot.interaction_allowed(interaction):
+            await notice(interaction, "Это личные настройки участника с разрешённой ролью.")
+            return False
+        return await super().interaction_check(interaction)
+
+    @discord.ui.button(label="Перевод")
+    async def toggle_translation(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Меняет перевод для новых сообщений участника."""
+        self.bot.service.set_conversation_preferences(self.owner_id, translation_enabled=not self.translation_enabled)
+        await self.bot.show_conversation_preferences(interaction)
+
+    @discord.ui.button(label="Язык собеседника")
+    async def toggle_language(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Меняет язык ответа при включённом переводе."""
+        self.bot.service.set_conversation_preferences(self.owner_id, reply_in_peer_language=not self.reply_in_peer_language)
+        await self.bot.show_conversation_preferences(interaction)
+
+    @discord.ui.button(label="Назад", row=1)
+    async def back(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        """Возвращает владельца настроек в личное меню."""
+        await self.bot.show_menu(interaction, replace=True)
+
 
 class DisconnectView(EphemeralView):
     """Подтверждает отключение только своего UEX, сохраняя историю переписок."""
@@ -380,6 +425,18 @@ class AdminDisconnectView(AdminAccountsScreen):
         await self.bot.show_admin_accounts(interaction, self.page, screen="disconnect")
 
 
+async def show_private_message_text(interaction: discord.Interaction, label: str, text: str, filename: str) -> None:
+    """Показывает сохранённый текст нажавшему, а длинный отправляет целиком файлом filename."""
+    content = f"**{label}**\n" + discord.utils.escape_markdown(text)
+    if len(chunks(content)) == 1:
+        await interaction.followup.send(content, ephemeral=True, suppress_embeds=True,
+                                        allowed_mentions=discord.AllowedMentions.none())
+        return
+    attachment = discord.File(io.BytesIO(text.encode("utf-8")), filename=filename)
+    await interaction.followup.send(f"{label} длиннее лимита сообщения Discord. Полный текст — в файле.",
+                                    file=attachment, ephemeral=True)
+
+
 class OriginalView(discord.ui.View):
     """Возвращает полный оригинал только владельцу сообщения с нужной ролью."""
 
@@ -410,14 +467,46 @@ class OriginalView(discord.ui.View):
                 LOGGER.warning("Оригинал UEX не загружен message=%s error_type=%s", self.message_id, type(exc).__name__)
                 await notice(interaction, "Срок локального хранения истёк. Сейчас не удалось получить оригинал с UEX.")
                 return
-        text = "**Оригинал**\n" + discord.utils.escape_markdown(original)
-        if len(chunks(text)) == 1:
-            await interaction.followup.send(text, ephemeral=True, suppress_embeds=True,
-                                            allowed_mentions=discord.AllowedMentions.none())
+        await show_private_message_text(interaction, "Оригинал", original, "original.txt")
+
+
+class SentTranslationButton(discord.ui.DynamicItem[discord.ui.Button],
+                            template=r"scdt:translation:(?P<message_id>[0-9a-f]{32})"):
+    """Открывает сохранённый перевод подтверждённого исходящего ответа, в том числе после рестарта."""
+
+    def __init__(self, message_id: str):
+        """Связывает кнопку с локальной записью исходящего сообщения message_id."""
+        super().__init__(discord.ui.Button(label="Перевод", custom_id=f"scdt:translation:{message_id}"))
+        self.message_id = message_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button,
+                             match: re.Match[str]) -> "SentTranslationButton":
+        """Восстанавливает кнопку по идентификатору записи в custom_id."""
+        return cls(match["message_id"])
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        """Показывает сохранённый текст только владельцу подтверждённого ответа в его ветке."""
+        await interaction.response.defer(ephemeral=True)
+        bot: TraderBot = interaction.client
+        owner_id = str(interaction.user.id)
+        record = bot.store.get("message", self.message_id)
+        if (interaction.guild_id != bot.settings.guild_id or not record or record["owner_id"] != owner_id
+                or record["source"] != "outgoing" or record["status"] != "delivered"):
+            await notice(interaction, "Это не твоя переписка или нет разрешённой роли.")
             return
-        attachment = discord.File(io.BytesIO(original.encode("utf-8")), filename="original.txt")
-        await interaction.followup.send("Оригинал длиннее лимита сообщения Discord. Полный текст — в файле.",
-                                        file=attachment, ephemeral=True)
+        try:
+            deal = await bot.service.deal(owner_id, record["deal_id"])
+        except (DiscordBackoff, PermissionError, ValueError) as exc:
+            await notice(interaction, str(exc))
+            return
+        if str(interaction.channel_id) != deal.get("thread_id"):
+            await notice(interaction, "Перевод доступен только в ветке этой сделки.")
+            return
+        if not record.get("translated"):
+            await notice(interaction, "Срок хранения перевода истёк.")
+            return
+        await show_private_message_text(interaction, "Перевод", record["translated"], "translation.txt")
 
 
 class DealView(discord.ui.View):
@@ -813,6 +902,16 @@ class TraderBot(discord.Client):
         await render(interaction, content=panel_text(self.settings.send_mode),
                      view=PanelView(self, str(interaction.user.id)), replace=replace)
 
+    async def show_conversation_preferences(self, interaction: discord.Interaction) -> None:
+        """Открывает личное окно настроек переписки участника с торговой ролью."""
+        if not self.interaction_allowed(interaction):
+            await notice(interaction, "Нужна разрешённая роль на нашем сервере.")
+            return
+        view = ConversationPreferencesView(self, str(interaction.user.id))
+        help_text = ("Запасной язык ответа — английский." if view.translation_enabled
+                     else "Новые сообщения передаются дословно.")
+        await render(interaction, content=f"**Настройки переписки**\n{help_text}", view=view)
+
     async def _admin_account_label(self, guild: discord.Guild | None, owner_id: str) -> str:
         """Получает ник участника owner_id с сервера, если его нет в кеше Discord."""
         user_id = int(owner_id)
@@ -1041,11 +1140,12 @@ class TraderBot(discord.Client):
             await self.set_subscription_date(interaction, date_text)
 
         self.add_view(PanelView(self))
+        self.add_dynamic_items(SentTranslationButton)
         for deal in self.store.all("deal"):
             if deal.get("thread_id"):
                 self.add_view(DealView(self, deal))
         for record in self.store.all("message"):
-            if record.get("display_id") and record["source"] == "incoming":
+            if record.get("display_id") and record["source"] == "incoming" and record.get("show_original", True):
                 self.add_view(OriginalView(self, record["id"]), message_id=int(record["display_id"]))
         await self.tree.sync(guild=guild)
 
@@ -1076,7 +1176,7 @@ class TraderBot(discord.Client):
         ids = [item[0] for row in self._panel_layout(message) for item in row]
         legacy = {"scdt:connect", "scdt:deals", "scdt:listings"}
         return (len(ids) == len(set(ids))
-                and legacy <= set(ids) <= legacy | {"scdt:search", "scdt:disconnect"})
+                 and legacy <= set(ids) <= legacy | {"scdt:search", "scdt:disconnect", "scdt:settings"})
 
     async def refresh_panel(self, *, create: bool = False) -> bool:
         """Обновляет найденную панель; создавать новую разрешено только команде администратора."""
@@ -1215,10 +1315,13 @@ class TraderBot(discord.Client):
         """Отправляет message в уже подготовленную сервисом ветку deal, сохраняя авторство и оригинал."""
         thread = await self.fetch_channel(int(deal["thread_id"]))
         sent = []
-        heading = ("Вы · сообщение с UEX" if message.get("sender") == deal["account"]
-                   else "Входящее · перевод на русский")
-        for index, piece in enumerate(chunks(f"**{heading}**\n" + message["translated"])):
-            view = OriginalView(self, message["id"]) if index == 0 else None
+        show_original = message.get("show_original", True)
+        heading = "Входящее · перевод на русский" if show_original else "Входящее"
+        if message.get("sender") == deal["account"]:
+            heading = "Вы · сообщение с UEX"
+        text = message["translated"] or message["original"]
+        for index, piece in enumerate(chunks(f"**{heading}**\n" + text)):
+            view = OriginalView(self, message["id"]) if index == 0 and show_original else None
             sent.append(await thread.send(piece, view=view))
         return str(sent[0].id)
 
@@ -1262,10 +1365,11 @@ class TraderBot(discord.Client):
             await self._unarchive_thread(thread)
         await self._refresh_deal_card(thread, deal)
 
-    async def _reply_feedback(self, message: discord.Message, text: str) -> None:
-        """Отвечает на message; отказ Discord фиксирует без повторной отправки сообщения в UEX."""
+    async def _reply_feedback(self, message: discord.Message, text: str, *, view: discord.ui.View | None = None) -> None:
+        """Отправляет краткий ответ Discord и при наличии добавляет компонент view."""
         try:
-            await message.reply(text, mention_author=False)
+            components = {"view": view} if view is not None else {}
+            await message.reply(text, mention_author=False, **components)
         except (DiscordBackoff, discord.RateLimited, discord.HTTPException) as exc:
             LOGGER.warning("Уведомление Discord не доставлено message=%s error_type=%s http=%s", message.id, type(exc).__name__, getattr(exc, "status", None))
 
@@ -1337,6 +1441,8 @@ class TraderBot(discord.Client):
             label = "Перевод не прошёл проверку точности, сообщение не отправлено"
         if self.settings.send_mode == "test":
             label = "🧪 Тестовый режим UEX · " + label
-        feedback = label + ("\n" + result["translated"] if result["translated"] else "")
-        for piece in chunks(feedback):
-            await self._reply_feedback(message, piece)
+        view = None
+        if result["status"] == "delivered" and result.get("translated") and result["translated"] != result["original"]:
+            view = discord.ui.View(timeout=None)
+            view.add_item(SentTranslationButton(result["id"]))
+        await self._reply_feedback(message, label, view=view)

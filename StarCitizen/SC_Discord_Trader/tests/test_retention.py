@@ -14,6 +14,7 @@ from trader.marketplace import DemoMarketplace, MarketError
 from trader.runtime import POLL_SECONDS, open_runtime
 from trader.service import DemoSink, TraderService, stable_id
 from trader.store import Store, Vault
+from trader.translation import IncomingTranslation
 
 DAY = 86400
 
@@ -28,7 +29,10 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.market = DemoMarketplace(self.store)
         self.sink = DemoSink()
         self.sink.incoming = AsyncMock(wraps=self.sink.incoming)
-        self.translator = SimpleNamespace(translate=AsyncMock(side_effect=lambda text, *args, **kwargs: text))
+        self.translator = SimpleNamespace(
+            translate=AsyncMock(side_effect=lambda text, *args, **kwargs: text),
+            translate_incoming=AsyncMock(side_effect=lambda text, *args, **kwargs: IncomingTranslation(text)),
+        )
         self.core = TraderService(self.store, Vault(Path(self.temp.name) / "key"),
                                   self.market, self.translator, self.sink)
         await self.core.connect("demo-1", "fixture")
@@ -100,20 +104,20 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         await self.core.scan("demo-1", force=True)
         self.assertEqual(self.store.get("deal", deal_id)["closed_at"], closed_at)
         self.market.messages = AsyncMock(wraps=self.market.messages)
-        translations = self.translator.translate.await_count
+        translations = self.translator.translate_incoming.await_count
         self.assertEqual(self.store.prune_expired(closed_at + 14 * DAY), (1, 0))
         self.market.messages.assert_not_awaited()
         self.assertEqual(await self.core.original("demo-1", message_id), remote["message"])
         self.market.messages.assert_awaited_once()
         self.assertNotIn("original", self.store.get("message", message_id))
-        self.assertEqual(self.translator.translate.await_count, translations)
+        self.assertEqual(self.translator.translate_incoming.await_count, translations)
         remote_deal = self.store.get("remote_deal", remote_deal["id"])
         remote_deal.update(date_closed=0, date_closed_client=0)
         self.store.put("remote_deal", remote_deal)
         self.assertEqual(await self.core.scan("demo-1", force=True), 0)
         self.assertEqual(self.sink.incoming.await_count, 1)
         self.assertNotIn("closed_at", self.store.get("deal", deal_id))
-        self.assertEqual(self.translator.translate.await_count, translations)
+        self.assertEqual(self.translator.translate_incoming.await_count, translations)
 
     async def test_original_checks_owner_role_account_and_unavailable_remote_history(self):
         """Загрузка оригинала не обходит владельца и роль, не скрывает потерю истории UEX."""

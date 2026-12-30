@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sc-discord-trader"
-version = "0.1.0"
+version = "0.1.1"
 description = "Личный торговый помощник UEX в Discord"
 readme = "README.md"
 authors = [{name = "johnniewalker89"}]

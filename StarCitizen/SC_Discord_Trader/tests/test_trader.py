@@ -5,6 +5,7 @@ import json
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -14,11 +15,13 @@ import httpx
 
 from trader.app import create_app
 from trader.config import Settings
-from trader.discord_bot import ArchivedDealView, ConnectGuideView, DealView, DealsView, OriginalView, PanelView, TraderBot, chunks, trade_thread_name
+from trader.discord_bot import (ArchivedDealView, ConnectGuideView, ConversationPreferencesView, DealView,
+                                DealsView, OriginalView, PanelView, SentTranslationButton, TraderBot, chunks,
+                                trade_thread_name)
 from trader.marketplace import DemoMarketplace, MarketError, UexMarketplace
 from trader.service import DemoSink, TraderService, owner_trade_type, stable_id
 from trader.store import Store, Vault
-from trader.translation import TranslationError, Translator, expand_trade_terms
+from trader.translation import IncomingTranslation, TranslationError, Translator, expand_trade_terms
 
 
 class RecordingSink(DemoSink):
@@ -77,6 +80,10 @@ class StubTranslator:
             self.after()
         return f"{target}: {text}"
 
+    async def translate_incoming(self, text, protected=(), *, context=None):
+        """Переводит тестовое входящее без указания языка собеседника."""
+        return IncomingTranslation(await self.translate(text, "en", "ru", protected, context=context))
+
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     """Проверяет общие сценарии без отправок реальным участникам."""
@@ -102,6 +109,59 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.core.scan(owner, force=True)
         deal_id = stable_id(owner, "DemoTrader", row["id"])
         return self.store.get("deal", deal_id)
+
+    async def test_reply_uses_last_known_peer_language_per_deal(self):
+        """Короткая реплика и свой ответ с сайта не меняют известный язык собеседника."""
+        french = await self.make_deal(peer="FrenchBuyer")
+        english = await self.make_deal(peer="EnglishBuyer")
+        self.translator.translate_incoming = AsyncMock(side_effect=[
+            IncomingTranslation("Вы можете встретиться?", "fr"),
+            IncomingTranslation("Ок"),
+            IncomingTranslation("Уже в игре", "ru"),
+            IncomingTranslation("Можно оплатить сейчас?", "en"),
+        ])
+        for deal, sender, text in (
+            (french, "FrenchBuyer", "Vous pouvez venir ?"),
+            (french, "FrenchBuyer", "OK"),
+            (french, "DemoTrader", "Я уже в игре"),
+            (english, "EnglishBuyer", "Can I pay now?"),
+        ):
+            self.market.add_message("demo-1", deal["external_id"], sender, text)
+            await self.core.scan("demo-1", force=True)
+        first = await self.core.reply("demo-1", french["id"], "fr", "Да")
+        second = await self.core.reply("demo-1", english["id"], "en", "Да")
+        self.assertEqual((first["translated"], second["translated"]), ("fr: Да", "en: Да"))
+
+        self.core.set_conversation_preferences("demo-1", reply_in_peer_language=False)
+        fallback = await self.core.reply("demo-1", french["id"], "fallback", "Да")
+        self.assertEqual(fallback["translated"], "en: Да")
+
+    async def test_disabled_translation_is_personal_and_preserves_exact_text(self):
+        """Дословная переписка обходит переводчик и сохраняет настройку в базе."""
+        deal = await self.make_deal()
+        self.core.set_conversation_preferences("demo-1", reply_in_peer_language=False)
+        self.core.set_conversation_preferences("demo-1", translation_enabled=False)
+        self.translator.translate_incoming = AsyncMock(side_effect=AssertionError("unexpected translator call"))
+        self.translator.translate = AsyncMock(side_effect=AssertionError("unexpected translator call"))
+        self.market.add_message("demo-1", deal["external_id"], "SpaceBuyer", "Bonjour, prix 8 000 UEC ?")
+        self.assertEqual(await self.core.scan("demo-1", force=True), 1)
+        incoming, = self.store.all("message", "demo-1")
+        self.assertEqual((incoming["original"], incoming["translated"], incoming["show_original"]),
+                         ("Bonjour, prix 8 000 UEC ?", "", False))
+        original = "  Как есть: 8 000 UEC  "
+        reply = await self.core.reply("demo-1", deal["id"], "raw", original)
+        self.assertEqual((reply["status"], reply["translated"]), ("delivered", ""))
+        remote = self.store.get("remote_message", reply["remote_id"])
+        self.assertEqual(remote["message"], original)
+        self.translator.translate_incoming.assert_not_awaited()
+        self.translator.translate.assert_not_awaited()
+
+        with closing(Store(self.path / "state.sqlite3")) as reopened:
+            restored = TraderService(reopened, self.vault, self.market, self.translator, self.sink)
+            self.assertFalse(restored.conversation_preferences("demo-1").translation_enabled)
+            self.assertFalse(restored.conversation_preferences("demo-1").reply_in_peer_language)
+            self.assertTrue(restored.conversation_preferences("demo-2").translation_enabled)
+            self.assertTrue(restored.conversation_preferences("demo-2").reply_in_peer_language)
 
     async def test_sale_purchase_separate_peers_and_owners(self):
         sale = await self.make_deal()
@@ -643,6 +703,59 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("file", call.kwargs)
                 self.assertTrue(call.kwargs["ephemeral"])
 
+    async def test_receipt_hides_translation_and_button_requires_its_owner_and_thread(self):
+        """Квитанция короткая, текст раскрывается лично и восстанавливается по id кнопки."""
+        bot = self.make_bot()
+        message_id = "a" * 32
+        record = {"id": message_id, "owner_id": "42", "deal_id": "deal", "source": "outgoing",
+                  "status": "delivered", "translated": "Oui, 500 aUEC", "original": "Да, 500 aUEC"}
+        bot.store.put("message", record)
+        bot.service = SimpleNamespace(reply=AsyncMock(return_value=record),
+                                      deal=AsyncMock(return_value={"thread_id": "456"}))
+        message = SimpleNamespace(id=12, attachments=[], content=record["original"], reply=AsyncMock())
+        await bot._send_thread_reply(message, "42", "deal")
+        receipt = message.reply.await_args
+        self.assertEqual(receipt.args, ("🧪 Тестовый режим UEX · UEX подтвердил запрос",))
+        button, = receipt.kwargs["view"].children
+        self.assertEqual(button.item.label, "Перевод")
+        restored = await SentTranslationButton.from_custom_id(
+            None, button.item, SentTranslationButton.__discord_ui_compiled_template__.fullmatch(button.custom_id))
+        for owner, thread, sees_translation in ((42, 456, True), (43, 456, False), (42, 457, False)):
+            with self.subTest(owner=owner, thread=thread):
+                interaction = SimpleNamespace(client=bot, guild_id=123, channel_id=thread,
+                    user=SimpleNamespace(id=owner), response=SimpleNamespace(defer=AsyncMock(), is_done=lambda: True),
+                    followup=SimpleNamespace(send=AsyncMock()))
+                await restored.callback(interaction)
+                response = interaction.followup.send.await_args
+                self.assertEqual("Oui, 500 aUEC" in response.args[0], sees_translation)
+                self.assertTrue(response.kwargs["ephemeral"])
+        record["translated"] = ""
+        message.reply.reset_mock()
+        await bot._send_thread_reply(message, "42", "deal")
+        self.assertNotIn("view", message.reply.await_args.kwargs)
+
+    async def test_untranslated_incoming_has_no_original_button(self):
+        """Исходный текст читается в ветке без лишнего компонента Discord."""
+        bot = self.make_bot()
+        thread = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=42)))
+        bot.fetch_channel = AsyncMock(return_value=thread)
+        await bot.incoming({"thread_id": "456", "account": "Owner"}, {
+            "id": "message", "sender": "Peer", "original": "Bonjour", "translated": "", "show_original": False,
+        })
+        thread.send.assert_awaited_once_with("**Входящее**\nBonjour", view=None)
+
+    async def test_preferences_view_disables_language_control_until_translation_is_enabled(self):
+        """Выключение перевода блокирует вторую кнопку, сохраняя выбор пользователя."""
+        bot = self.make_bot()
+        bot.service = TraderService(bot.store, None, None, None, None)
+        bot.service.set_conversation_preferences("42", translation_enabled=False)
+        view = ConversationPreferencesView(bot, "42")
+        self.assertEqual(view.toggle_translation.label, "Перевод: выкл")
+        self.assertTrue(view.toggle_language.disabled)
+        self.assertTrue(bot.service.conversation_preferences("42").reply_in_peer_language)
+        bot.service.set_conversation_preferences("42", translation_enabled=True)
+        self.assertFalse(ConversationPreferencesView(bot, "42").toggle_language.disabled)
+
     async def test_panel_is_registered_for_admins_and_runtime_denies_other_actors(self):
         """Панель требует Administrator при регистрации и выполнении, включая bot-участника."""
         bot = self.make_bot()
@@ -1025,7 +1138,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await guide.interaction_check(stranger))
         self.assertIsNone(store.get("account", "1234"))
         self.assertEqual([b.custom_id for b in PanelView(bot).children],
-                         ["scdt:connect", "scdt:disconnect", "scdt:deals", "scdt:search", "scdt:listings"])
+                         ["scdt:connect", "scdt:disconnect", "scdt:deals", "scdt:search", "scdt:listings", "scdt:settings"])
         bot.start_account_scan("1234")
         bot.start_account_scan("1234")
         await asyncio.sleep(0)

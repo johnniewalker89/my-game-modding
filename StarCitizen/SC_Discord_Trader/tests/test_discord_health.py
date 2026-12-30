@@ -24,6 +24,7 @@ from trader.marketplace import DemoMarketplace
 from trader.runtime import open_runtime
 from trader.service import TraderService
 from trader.store import Store, Vault
+from trader.translation import IncomingTranslation
 
 
 class DiscordHealthTests(unittest.IsolatedAsyncioTestCase):
@@ -45,7 +46,7 @@ class DiscordHealthTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsInstance(message.channel, discord.PartialMessageable)
                 self.assertIsNone(message.guild)
                 bot.service = SimpleNamespace(reply=AsyncMock(
-                    return_value={"status": "delivered", "translated": "Fixture reply"}))
+                    return_value={"id": "a" * 32, "status": "delivered", "translated": "Fixture reply", "original": "Беру"}))
                 channel = Mock(spec=discord.Thread, id=200, parent_id=100, guild=SimpleNamespace(id=1))
                 channel.is_private.return_value = True
                 bot.fetch_channel = AsyncMock(return_value=channel)
@@ -55,8 +56,10 @@ class DiscordHealthTests(unittest.IsolatedAsyncioTestCase):
 
                 bot.fetch_channel.assert_awaited_once_with(200)
                 bot.service.reply.assert_awaited_once_with("123", "fixture", "300", event["content"])
-                bot._reply_feedback.assert_awaited_once_with(
-                    message, "🧪 Тестовый режим UEX · UEX подтвердил запрос\nFixture reply")
+                bot._reply_feedback.assert_awaited_once()
+                receipt = bot._reply_feedback.await_args
+                self.assertEqual(receipt.args, (message, "🧪 Тестовый режим UEX · UEX подтвердил запрос"))
+                self.assertEqual(receipt.kwargs["view"].children[0].item.label, "Перевод")
 
                 for changes in ({"channel_id": "201"}, {"guild_id": "2"},
                                 {"author": {**event["author"], "id": "124"}}):
@@ -158,8 +161,8 @@ class DiscordHealthTests(unittest.IsolatedAsyncioTestCase):
                         """Снимает роль между чтением UEX и публикацией перевода."""
                         nonlocal roles
                         roles = []
-                        return "Перевод"
-                    translator.translate.side_effect = translate
+                        return IncomingTranslation("Перевод")
+                    translator.translate_incoming = AsyncMock(side_effect=translate)
                     bot.thread = AsyncMock()
                     with self.assertRaises(PermissionError):
                         await service.scan("123")
@@ -190,7 +193,8 @@ class DiscordHealthTests(unittest.IsolatedAsyncioTestCase):
                     for error in (DiscordBackoff(300), discord.HTTPException(
                             SimpleNamespace(status=429, reason="Too Many Requests"), "fixture")):
                         with self.subTest(delivered=delivered, error_type=type(error).__name__):
-                            result = AsyncMock(return_value={"status": "delivered", "translated": "English"})
+                            result = AsyncMock(return_value={"id": "a" * 32, "status": "delivered",
+                                                             "translated": "English", "original": "Беру"})
                             if not delivered:
                                 result.side_effect = DiscordBackoff(300)
                             bot.service = SimpleNamespace(reply=result)

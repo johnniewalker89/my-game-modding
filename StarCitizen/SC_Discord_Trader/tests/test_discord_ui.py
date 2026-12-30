@@ -312,7 +312,7 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
         second.edit_original_response.assert_not_awaited()
         self.assertTrue(public.is_persistent())
         self.assertEqual([item.custom_id for item in public.children],
-                         ["scdt:connect", "scdt:disconnect", "scdt:deals", "scdt:search", "scdt:listings"])
+                         ["scdt:connect", "scdt:disconnect", "scdt:deals", "scdt:search", "scdt:listings", "scdt:settings"])
         self.assertIs(EphemeralView._active[20], other)
 
     async def test_commands_and_panel_use_only_configured_channel_and_its_threads(self):
@@ -369,7 +369,7 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
         public = PanelView(bot)
         self.views.append(public)
         self.assertEqual([[item["label"] for item in row["components"]] for row in public.to_components()],
-                         [["Подключить UEX", "Отключить UEX"], ["Мои сделки", "Найти товар", "Объявления"]])
+                         [["Подключить UEX", "Отключить UEX"], ["Мои сделки", "Найти товар", "Объявления"], ["Настройки"]])
         self.assertEqual(public.disconnect_button.style, discord.ButtonStyle.secondary)
         disconnect = next(item for item in panel.children if item.label == "Отключить UEX")
 
@@ -490,7 +490,7 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
         await bot.show_menu(entry)
         panel = self.visible[10]
         self.views.append(panel)
-        self.assertEqual(len(panel.children), 5)
+        self.assertEqual(len(panel.children), 6)
         opening = actor_interaction(source=False)
         await command.callback(opening)
         listing = self.visible[10]
