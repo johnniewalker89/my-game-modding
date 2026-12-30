@@ -1,9 +1,9 @@
 ﻿param(
     [Parameter(Mandatory = $true)][string]$PackagePath,
-    [string]$ReleaseCacheBuild = '5.0.0-live.13468618',
-    [string]$ReleaseRuScTag = '5.0.0-v145',
-    [string]$StarterFileName = 'global.ini.20261219-5.0.0-v145-2.1.17.starter-clean.bak',
-    [string]$ExpectedVersion = '2.1.17',
+    [string]$ReleaseCacheBuild = '5.0.0-live.13486822',
+    [string]$ReleaseRuScTag = '5.0.0-v148',
+    [string]$StarterFileName = 'global.ini.20261230-5.0.0-v148-2.1.18.starter-clean.bak',
+    [string]$ExpectedVersion = '2.1.18',
     [int]$ExpectedBlueprintCount = 1721
 )
 

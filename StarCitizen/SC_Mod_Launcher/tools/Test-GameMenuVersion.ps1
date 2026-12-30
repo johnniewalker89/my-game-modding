@@ -47,11 +47,26 @@ try {
         Assert-Menu ($result.Report.operationCount -eq 0 -and (Get-SCFileSha256 $global) -eq $hash) 'Missing or unowned stamp should be preserved.'
     }
     $context = Read-SCLocalizationData -GlobalIniPath $global
+    $englishKey = 'Frontend_PU_Version,P'
+    $englishLabel = 'Alpha 5.0: New Horizons'
+    $englishContext = [pscustomobject]@{ Values = @{ $englishKey = $englishLabel } }
+    $englishStamp = @(New-SCGameMenuVersionOperations -Context $englishContext -LauncherVersion $version -AddLauncherStamp)
+    Assert-Menu ($englishStamp.Count -eq 1) 'English mode should add a launcher stamp to its stock label.'
+    Assert-Menu ($englishStamp[0].NewValue -eq ($englishLabel + '\nSC Mod Launcher: ' + $version)) 'Launcher stamp must keep the original English game version.'
+    $englishContext.Values[$englishKey] = $englishStamp[0].NewValue
+    $englishRepeat = @(New-SCGameMenuVersionOperations -Context $englishContext -LauncherVersion $version -AddLauncherStamp)
+    Assert-Menu ($englishRepeat.Count -eq 0) 'English stamp must not duplicate itself.'
+
+    . (Join-Path $sourceRoot 'shared\SC_English_Game_Text.ps1')
+    $stockText = 'Visit ~mission(Location).'
+    $hint = [pscustomobject]@{ Key = 'contract'; OriginalValue = $stockText; NewValue = '[Ч] ' + $stockText + '\n<EM4>Репутация</EM4>: [Ф350/Г650]' }
+    ConvertTo-SCEnglishGameText -Operations @($hint)
+    Assert-Menu ($hint.NewValue -ceq ('[BP] ' + $stockText + '\n<EM4>Reputation</EM4>: [F350/G650]')) 'English rendering changed game text, tags, or numeric thresholds.'
     $rejected = $false
     try { New-SCGameMenuVersionOperations -Context $context -LauncherVersion 'bad-version' | Out-Null } catch { $rejected = $true }
     Assert-Menu $rejected 'Invalid launcher version should be rejected.'
 
-    Write-Host 'PASS: menu version dry-run/apply, both keys, report, backup/restore, RuSC preservation, repeat and absent/unowned stamp.'
+    Write-Host 'PASS: menu version and English hint rendering, RuSC preservation, repeat, backup and restore.'
 } finally {
     $resolvedRoot = [System.IO.Path]::GetFullPath($root)
     $tempParent = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\') + '\'

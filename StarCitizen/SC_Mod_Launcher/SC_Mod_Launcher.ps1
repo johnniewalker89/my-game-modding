@@ -7,7 +7,9 @@
     [switch]$DryRun,
     [switch]$StagingApply,
     [switch]$ApplyLive,
-    [string]$LauncherVersion = '2.1.17'
+    [switch]$EnglishProfile,
+    [string]$EnglishWorkDirectory,
+    [string]$LauncherVersion = '2.1.18'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -865,24 +867,34 @@ function Test-SCWikiItemPassportSource {
             throw 'SCMDB LIVE version is unavailable.'
         }
 
-        $versions = Get-SCMiningWikiGameVersions -Headers $Headers
-        $wikiVersion = Resolve-SCMiningWikiGameVersion -CacheKey $CacheKey -Versions $versions -TargetPatch (Get-SCRequestedGamePatch -GamePath $LivePath)
-        $result = Invoke-SCMiningWikiItemPage -Type 'WeaponGun' -Page 1 -WikiVersion ([string]$wikiVersion.Code) -Headers $Headers
-        if ($null -eq $result) {
-            return $false
-        }
-        if (@($result.data).Count -eq 0) {
-            throw 'empty response'
-        }
+        $candidates = @(Get-SCMiningWikiPassportCandidates -CacheKey $CacheKey -Headers $Headers -TargetPatch (Get-SCRequestedGamePatch -GamePath $LivePath))
+        $candidateError = $null
+        foreach ($candidate in $candidates) {
+            try {
+                $result = Invoke-SCMiningWikiItemPage -Type 'WeaponGun' -Page 1 -WikiVersion ([string]$candidate.Code) -Headers $Headers -UseDefaultVersion:$candidate.UseDefaultVersion
+                if (@($result.data).Count -eq 0) {
+                    throw [System.IO.InvalidDataException]::new('empty response')
+                }
+            }
+            catch {
+                if (Test-SCMiningWikiCandidateError -ErrorRecord $_) {
+                    if ($null -eq $candidateError -or $candidate.UseDefaultVersion) { $candidateError = $_ }
+                    continue
+                }
+                throw
+            }
 
-        $matchText = if ([string]$wikiVersion.Match -eq 'exact') {
-            "exact $($wikiVersion.Code)"
+            $matchText = if ([string]$candidate.Match -eq 'exact') {
+                "exact $($candidate.Code)"
+            }
+            else {
+                "compatible $($candidate.Code) for $($candidate.RequestedCode)"
+            }
+            Write-Host "Source Wiki item passports: OK; $matchText"
+            return $true
         }
-        else {
-            "compatible $($wikiVersion.Code) for $($wikiVersion.RequestedCode)"
-        }
-        Write-Host "Source Wiki item passports: OK; $matchText"
-        return $true
+        if ($null -ne $candidateError) { throw $candidateError }
+        throw 'Star Citizen Wiki returned no item data.'
     }
     catch {
         Write-Host "Source Wiki item passports: FAIL; $($_.Exception.Message)"
@@ -898,7 +910,13 @@ function Write-ConsolePreflightSummary {
 
     Write-Host 'SC Mod Launcher preflight'
     Write-Host "LIVE: $LivePath"
-    Write-Host "global.ini: $(if (Test-Path -LiteralPath (Get-SCGlobalIniPath -LivePath $LivePath) -PathType Leaf) { 'OK' } else { 'MISSING' })"
+    $hasBase = if ($EnglishProfile) {
+        (Test-Path -LiteralPath (Join-Path $LivePath 'Data.p4k') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $LivePath 'build_manifest.id') -PathType Leaf)
+    } else {
+        Test-Path -LiteralPath (Get-SCGlobalIniPath -LivePath $LivePath) -PathType Leaf
+    }
+    Write-Host "global.ini: $(if ($hasBase) { 'OK' } else { 'MISSING' })"
     Write-Host "Modules: $($script:Modules.Count)"
     Write-Host "Module names: $(Get-SCModuleNamesText)"
 
@@ -1102,6 +1120,55 @@ if ($WarmCache) {
     exit 0
 }
 
+if ($EnglishWorkDirectory) {
+    if (-not $EnglishProfile -or -not $ApplyLive) {
+        throw 'English preview requires the selected English profile and the apply action.'
+    }
+    $work = [IO.Path]::GetFullPath($EnglishWorkDirectory)
+    $tempRoot = [IO.Path]::GetTempPath().TrimEnd('\', '/')
+    if ((Split-Path -Parent $work) -ne $tempRoot -or
+        (Split-Path -Leaf $work) -notmatch '^sc-english-[a-f0-9]{32}$') {
+        throw 'English preview is restricted to its temporary working folder.'
+    }
+    $folder = Get-Item -LiteralPath $work
+    $base = Get-Item -LiteralPath (Join-Path $work 'stock.ini')
+    if (-not $folder.PSIsContainer -or $base.PSIsContainer -or
+        ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ($base.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'English preview requires an ordinary temporary folder and stock INI file.'
+    }
+    Write-Host 'Progress: apply cache'
+    Assert-SCLocalCachesAvailable
+    $selected = Read-SelectedOptionsJson -Path $SelectedOptionsJson
+    Write-Host 'Progress: apply plan'
+    $plan = Invoke-SCModPatchPlan -LivePath $LivePath -GlobalIniPath $base.FullName -ScriptRoot $ScriptRoot -SelectedOptionsByModule $selected -LauncherVersion $LauncherVersion -EnglishGameText
+    if ($plan.Conflicts.Count -ne 0) {
+        throw "English preview stopped because $($plan.Conflicts.Count) localization conflicts were found."
+    }
+    $output = Join-Path $work 'preview.ini'
+    if ($plan.ApplyPreview.ChangedLineCount -eq 0) {
+        [IO.File]::Copy($base.FullName, $output, $false)
+    } else {
+        $stream = [IO.File]::Open($output, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try {
+            $writer = New-Object IO.StreamWriter($stream, $plan.Context.EncodingInfo.Encoding)
+            try {
+                foreach ($line in $plan.ApplyPreview.Lines) { $writer.WriteLine($line) }
+            } finally { $writer.Dispose() }
+        } finally { $stream.Dispose() }
+    }
+    Write-Host "English preview changed keys: $($plan.ApplyPreview.ChangedLineCount)"
+    Write-Host "Operations: $($plan.Operations.Count)"
+    Write-Host "Changed lines: $($plan.ApplyPreview.ChangedLineCount)"
+    Write-Host "Conflicts: $($plan.Conflicts.Count)"
+    Get-ModuleSummaryLines -Report ([pscustomobject]@{ modules = $plan.ModuleReports }) | ForEach-Object { Write-Host $_ }
+    exit 0
+}
+
+if ($EnglishProfile) {
+    throw 'English apply must prepare a preview before installing the result.'
+}
+
 if ($DryRun) {
     $selected = Read-SelectedOptionsJson -Path $SelectedOptionsJson
     Assert-SCLocalCachesAvailable
@@ -1125,6 +1192,7 @@ if ($ApplyLive) {
     Write-Host 'Progress: apply plan'
     $result = Invoke-SCModPatch -LivePath $LivePath -ScriptRoot $ScriptRoot -SelectedOptionsByModule $selected -LauncherVersion $LauncherVersion
     Write-ConsoleLiveApplySummary -Result $result
+    if ($result.Report.conflictCount -gt 0) { exit 1 }
     exit 0
 }
 

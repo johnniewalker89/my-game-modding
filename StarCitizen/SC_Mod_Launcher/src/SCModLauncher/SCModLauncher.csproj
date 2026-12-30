@@ -13,9 +13,11 @@
     <ApplicationIcon>Assets\scm-launcher.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
     <Resource Include="Assets\scm-launcher.ico" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="SCModLauncher.TransportTests" />
+    <InternalsVisibleTo Include="SCModLauncher.PresentationTests" />
   </ItemGroup>
 </Project>

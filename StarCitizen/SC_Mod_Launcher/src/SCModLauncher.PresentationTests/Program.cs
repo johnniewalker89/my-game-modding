@@ -1,5 +1,7 @@
 ﻿using System.Reflection;
 using SCModLauncher;
+using System.IO;
+using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Windows.Controls;
@@ -113,3 +115,87 @@ foreach (var (saved, label) in new[] { ("Оптика", "Прицелы"), ("Д�
     priorOrder = order;
 }
 Console.WriteLine("PASS: optics, muzzle and underbarrel display at the end of FPS-оружие in order.");
+
+var isolated = Directory.CreateTempSubdirectory("sc-english-tests-");
+try
+{
+    var game = Directory.CreateDirectory(Path.Combine(isolated.FullName, "LIVE"));
+    var launcher = Directory.CreateDirectory(Path.Combine(isolated.FullName, "launcher"));
+    var manifest = Path.Combine(game.FullName, "build_manifest.id");
+    File.WriteAllText(manifest, """{"Data":{"Branch":"sc-alpha-5.0.0","RequestedP4ChangeNum":"1234"}}""");
+    var stock = Encoding.UTF8.GetBytes("Base=English text\r\nOther=Text kept\r\n");
+    using (var archive = ZipFile.Open(Path.Combine(game.FullName, "Data.p4k"), ZipArchiveMode.Create))
+    using (var entry = archive.CreateEntry("Data/Localization/english/global.ini").Open())
+        entry.Write(stock);
+    var ini = Path.Combine(game.FullName, "data", "Localization", "english", "global.ini");
+    var cfg = Path.Combine(game.FullName, "user.cfg");
+    var originalCfg = Encoding.UTF8.GetPreamble().Concat(
+        Encoding.UTF8.GetBytes("g_language = korean_(south_korea)\r\nr_Custom = 1\r\n")).ToArray();
+    File.WriteAllBytes(cfg, originalCfg);
+    var build = EnglishGameBuild.Read(game.FullName);
+    Require(EnglishGameText.Read(game.FullName, build).SequenceEqual(stock), "Read the stock ZIP entry");
+    var installation = new EnglishLocalizationInstallation(game.FullName, launcher.FullName);
+    var result = Encoding.UTF8.GetBytes("Base=English text\\nПодсказка\r\nOther=Text kept\r\n");
+    Require(installation.Apply(installation.Inspect(), build, result, false), "First English apply");
+    Require(File.ReadAllBytes(ini).SequenceEqual(result), "English output written");
+    Require(EnglishLocalizationInstallation.ReadLanguage(cfg) == "english", "English activated with BOM");
+    Require(File.ReadAllText(cfg).Contains("r_Custom = 1"), "Unrelated configuration preserved");
+    var appliedAt = File.GetLastWriteTimeUtc(ini);
+    Require(!installation.Apply(installation.Inspect(), build, result, false), "Repeat is no change");
+    Require(File.GetLastWriteTimeUtc(ini) == appliedAt, "Repeat did not write");
+    installation.Restore();
+    Require(!File.Exists(ini) && File.ReadAllBytes(cfg).SequenceEqual(originalCfg), "Return to prior language and no loose file");
+
+    var foreign = Encoding.UTF8.GetBytes("Base=Custom English\r\n");
+    File.WriteAllBytes(ini, foreign);
+    var found = installation.Inspect();
+    Require(found.Foreign, "Foreign file detected");
+    RequireThrows<InvalidOperationException>(() => installation.Apply(found, build, result, false), "Foreign file protected");
+    Require(File.ReadAllBytes(ini).SequenceEqual(foreign), "Foreign file untouched without choice");
+    installation.Apply(found, build, result, true);
+    File.WriteAllBytes(ini, foreign);
+    RequireThrows<IOException>(installation.Restore, "Out-of-band edits protected during restore");
+    File.WriteAllBytes(ini, result);
+    var appliedConfig = File.ReadAllBytes(cfg);
+    File.AppendAllText(cfg, "\r\nr_Unrelated = 2");
+    var editedConfig = File.ReadAllBytes(cfg);
+    RequireThrows<IOException>(installation.Restore, "External config edits protected during restore");
+    Require(File.ReadAllBytes(cfg).SequenceEqual(editedConfig), "Failed restore did not rewrite externally edited config");
+    Require(File.ReadAllBytes(ini).SequenceEqual(result), "Failed restore did not partly remove the overlay");
+    File.WriteAllBytes(cfg, appliedConfig);
+    installation.Restore();
+    Require(File.ReadAllBytes(ini).SequenceEqual(foreign), "Confirmed replacement is reversible");
+    Require(File.ReadAllBytes(cfg).SequenceEqual(originalCfg), "Original config restored byte for byte");
+
+    var inspected = installation.Inspect();
+    File.AppendAllText(cfg, "\r\nnew_SETTING = 1");
+    RequireThrows<IOException>(() => installation.Apply(inspected, build, result, true), "Concurrent config edit protected");
+    var current = installation.Inspect();
+    File.WriteAllText(manifest, """{"Data":{"Branch":"sc-alpha-5.0.0","RequestedP4ChangeNum":"1235"}}""");
+    RequireThrows<IOException>(() => installation.Apply(current, build, result, true), "Changed game build protected");
+    var duplicateSettings = Encoding.UTF8.GetBytes("g_language = korean_(south_korea)\r\ng_languageAudio = english\r\ng_language = \"english\"\r\n");
+    Require(EnglishLocalizationInstallation.ReadLanguage(duplicateSettings) == "english", "Last effective language setting is used");
+    var normalized = Encoding.UTF8.GetString(EnglishLocalizationInstallation.SetLanguage(duplicateSettings, "korean_(south_korea)"));
+    Require(normalized.Split("g_language = korean_(south_korea)").Length == 3 &&
+        normalized.Contains("g_languageAudio = english"), "Conflicting language assignments are normalized while audio is preserved");
+    Console.WriteLine("PASS: English base read, first apply, repeat, foreign files, build drift and exact rollback");
+}
+finally
+{
+    if (string.Equals(Path.GetDirectoryName(isolated.FullName),
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath())), StringComparison.OrdinalIgnoreCase) &&
+        (isolated.Attributes & FileAttributes.ReparsePoint) == 0)
+        isolated.Delete(recursive: true);
+}
+
+static void Require(bool condition, string message)
+{
+    if (!condition) throw new Exception(message);
+}
+
+static void RequireThrows<T>(Action action, string message) where T : Exception
+{
+    try { action(); }
+    catch (T) { return; }
+    throw new Exception(message);
+}

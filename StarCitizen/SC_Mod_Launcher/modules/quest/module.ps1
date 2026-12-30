@@ -1,4 +1,5 @@
 ﻿. (Join-Path (Split-Path -Parent $PSScriptRoot) 'scmdb\SC_Crafting_Catalog.ps1')
+. (Join-Path $PSScriptRoot '..\..\shared\SC_Wikelo_Item_Hints.ps1')
 
 function Get-SCQuestPatchPlan {
     param(
@@ -562,99 +563,19 @@ function Remove-SCQuestVisibleScmdbBranding {
 function Test-SCQuestHasWikeloItemHintBlock {
     param([AllowEmptyString()][string]$Value)
 
-    return ([string]$Value -match '\\n\\n<EM\d>Wikelo(?:-| )заказы:?</EM\d>')
+    return $script:SCWikeloSection.IsMatch([string]$Value)
 }
 
 function Remove-SCQuestWikeloItemHintBlock {
     param([AllowEmptyString()][string]$Value)
 
-    return [regex]::Replace(
-        [string]$Value,
-        '\\n\\n<EM\d>Wikelo(?:-| )заказы:?</EM\d>.*?(?=(?:\\n\\n(?:<EM[1-5]>)?(?:Крафт:|Базовые ТТХ \(Erkul\)|ТТХ \(Erkul\)|Базовые ТТХ))|$)',
-        '',
-        [System.Text.RegularExpressions.RegexOptions]::Singleline)
-}
-
-function Trim-SCQuestEncodedTrailingBreaks {
-    param([AllowEmptyString()][string]$Value)
-
-    return [regex]::Replace([string]$Value, '(?:\\n)+$', '')
-}
-
-function Trim-SCQuestEncodedLeadingBreaks {
-    param([AllowEmptyString()][string]$Value)
-
-    return [regex]::Replace([string]$Value, '^(?:\\n)+', '')
-}
-
-function Get-SCQuestItemPassportBlock {
-    param([AllowEmptyString()][string]$Value)
-
-    $labelPattern = '(?:Базовые ТТХ \(Erkul\)|ТТХ \(Erkul\)|Базовые ТТХ)'
-    $pattern = '(?s)(?<block>(?:\\n\\n)?(?:<EM[1-5]>)?' + $labelPattern + '(?:</EM[1-5]>)?(?:\\n(?!\\n)[^\\]*){0,4})$'
-    $match = [regex]::Match([string]$Value, $pattern)
-    if (-not $match.Success) {
-        return ''
-    }
-
-    return (Trim-SCQuestEncodedLeadingBreaks -Value ([string]$match.Groups['block'].Value))
-}
-
-function Remove-SCQuestItemPassportBlock {
-    param([AllowEmptyString()][string]$Value)
-
-    $labelPattern = '(?:Базовые ТТХ \(Erkul\)|ТТХ \(Erkul\)|Базовые ТТХ)'
-    $pattern = '(?s)(?:\\n\\n)?(?:<EM[1-5]>)?' + $labelPattern + '(?:</EM[1-5]>)?(?:\\n(?!\\n)[^\\]*){0,4}$'
-    return (Trim-SCQuestEncodedTrailingBreaks -Value ([regex]::Replace([string]$Value, $pattern, '')))
-}
-
-function Get-SCQuestItemCraftHintBlock {
-    param([AllowEmptyString()][string]$Value)
-
-    $pattern = '(?s)(?<block>(?:\\n\\n)?(?:<EM[1-5]>)?Крафт:(?:</EM[1-5]>)?\s*[^\\]*(?=$|\\n\\n))$'
-    $match = [regex]::Match([string]$Value, $pattern)
-    if (-not $match.Success) {
-        return ''
-    }
-
-    return (Trim-SCQuestEncodedLeadingBreaks -Value ([string]$match.Groups['block'].Value))
-}
-
-function Remove-SCQuestItemCraftHintBlock {
-    param([AllowEmptyString()][string]$Value)
-
-    $pattern = '(?s)(?:\\n\\n)?(?:<EM[1-5]>)?Крафт:(?:</EM[1-5]>)?\s*[^\\]*(?=$|\\n\\n)$'
-    return (Trim-SCQuestEncodedTrailingBreaks -Value ([regex]::Replace([string]$Value, $pattern, '')))
+    return (Remove-SCWikeloItemHintBlock -Value $Value)
 }
 
 function Set-SCQuestWikeloItemHintBlock {
-    param(
-        [AllowEmptyString()][string]$Value,
-        [string]$Block
-    )
+    param([AllowEmptyString()][string]$Value, [string]$Block)
 
-    $clean = Remove-SCQuestWikeloItemHintBlock -Value $Value
-    $passportBlock = Get-SCQuestItemPassportBlock -Value $clean
-    $withoutPassport = if ([string]::IsNullOrWhiteSpace($passportBlock)) { $clean } else { Remove-SCQuestItemPassportBlock -Value $clean }
-    $craftBlock = Get-SCQuestItemCraftHintBlock -Value $withoutPassport
-    $base = if ([string]::IsNullOrWhiteSpace($craftBlock)) { $withoutPassport } else { Remove-SCQuestItemCraftHintBlock -Value $withoutPassport }
-    $base = Trim-SCQuestEncodedTrailingBreaks -Value $base
-
-    $sections = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrWhiteSpace($base)) {
-        $sections.Add($base)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($Block)) {
-        $sections.Add($Block)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($craftBlock)) {
-        $sections.Add($craftBlock)
-    }
-    if (-not [string]::IsNullOrWhiteSpace($passportBlock)) {
-        $sections.Add($passportBlock)
-    }
-
-    return (($sections.ToArray()) -join '\n\n').TrimEnd()
+    return (Set-SCWikeloItemHintBlock -Value $Value -Block $Block)
 }
 
 function ConvertTo-SCQuestArray {
@@ -745,7 +666,7 @@ function Get-SCQuestCleanWikeloShipName {
 }
 
 function Get-SCQuestWikeloOrderAmountLabel {
-    param($Order)
+    param($Order, [int]$UnitsPerItem = 1)
 
     $min = Get-SCQuestPropertyValue -Object $Order -Name 'minAmount'
     $max = Get-SCQuestPropertyValue -Object $Order -Name 'maxAmount'
@@ -760,6 +681,8 @@ function Get-SCQuestWikeloOrderAmountLabel {
         $hasMax = $false
     }
 
+    $minValue *= $UnitsPerItem
+    $maxValue *= $UnitsPerItem
     if ($hasMin -and $hasMax) {
         if ($minValue -eq $maxValue) {
             return [string]$minValue
@@ -779,76 +702,106 @@ function Get-SCQuestWikeloOrderAmountLabel {
     return ''
 }
 
+function Get-SCQuestWikeloCraftInputs {
+    param([string]$CacheKey)
+
+    $catalog = Read-SCCraftingCatalog -CacheKey $CacheKey
+    $inputs = @{}
+    foreach ($recipe in $catalog.blueprintData.blueprints) {
+        if ($recipe.gear -ne 'missionitems' -or -not $recipe.productName) { continue }
+
+        # Only discrete inventory items get a ship list. Bulk resources can still be alternatives.
+        $inputs[$recipe.productName] = @(
+            foreach ($slot in $recipe.tiers[0].slots) {
+                foreach ($option in $slot.options) {
+                    if ($option.type -ne 'item') { continue }
+                    $choice = ''
+                    if ($slot.options.Count -gt 1) {
+                        $choices = foreach ($part in $slot.options) {
+                            $name = if ($part.type -eq 'item') { $part.itemName } else { $part.resourceName }
+                            Format-SCCraftingIngredient -Name $name -Quantity $part.quantity -Kind $part.type
+                        }
+                        $choice = $choices -join ' или '
+                    }
+                    [pscustomobject]@{
+                        Name = [string]$option.itemName
+                        Units = [int]$option.quantity
+                        Product = [string]$recipe.productName
+                        Choice = $choice
+                    }
+                }
+            }
+        )
+    }
+    return $inputs
+}
+
+function Add-SCQuestWikeloShipOrder {
+    param([hashtable]$Resources, [string]$Name, [string]$Ship, $Order, $Ingredient)
+
+    if (-not $Resources.ContainsKey($Name)) {
+        $Resources[$Name] = [pscustomobject]@{ Name = $Name; Ships = @{}; Crafts = @{}; ResourceIds = @{} }
+    }
+    $entry = $Resources[$Name]
+    if ($null -eq $Ingredient) {
+        $entry.ResourceIds[[string]$Order.resource] = $true
+        $ships = $entry.Ships
+        $amount = Get-SCQuestWikeloOrderAmountLabel -Order $Order
+    }
+    else {
+        $product = $Ingredient.Product
+        if (-not $entry.Crafts.ContainsKey($product)) {
+            $entry.Crafts[$product] = [pscustomobject]@{ Product = $product; Choice = $Ingredient.Choice; Ships = @{} }
+        }
+        $ships = $entry.Crafts[$product].Ships
+        $amount = Get-SCQuestWikeloOrderAmountLabel -Order $Order -UnitsPerItem $Ingredient.Units
+    }
+
+    if (-not $ships.ContainsKey($Ship)) {
+        $ships[$Ship] = $amount
+    }
+    elseif ($amount -and $ships[$Ship] -ne $amount) {
+        $amounts = @($ships[$Ship] -split '/' | Where-Object { $_ }) + $amount
+        $ships[$Ship] = ($amounts | Sort-Object -Unique) -join '/'
+    }
+}
+
 function New-SCQuestWikeloResourceShipMap {
     $scmdb = Get-SCQuestScmdbData
     $data = $scmdb.Data
-    $contracts = @()
-    $contracts += @(ConvertTo-SCQuestArray $data.contracts)
+    $contracts = @(ConvertTo-SCQuestArray $data.contracts)
     $contracts += @(ConvertTo-SCQuestArray (Get-SCQuestPropertyValue -Object $data -Name 'legacyContracts'))
+    $inputs = Get-SCQuestWikeloCraftInputs -CacheKey $scmdb.Version
+
+    # Keep War and Sneak separate when multiple rewards share the same short ship name.
+    $variants = @{}
+    $trades = foreach ($contract in $contracts) {
+        if ($contract.debugName -notmatch 'TheCollector' -or -not $contract.haulingOrders) { continue }
+        foreach ($reward in $contract.itemRewards) {
+            if ($reward.itemType -ne 'vehicle' -or -not $reward.name) { continue }
+            $ship = Get-SCQuestCleanWikeloShipName -Name $reward.name
+            if (-not $ship) { continue }
+            if (-not $variants.ContainsKey($ship)) { $variants[$ship] = @{} }
+            $variants[$ship][$reward.name] = $true
+            [pscustomobject]@{ Ship = $ship; Reward = $reward.name; Orders = $contract.haulingOrders }
+        }
+    }
 
     $resources = @{}
-    foreach ($contract in $contracts) {
-        if ([string]$contract.debugName -notmatch 'TheCollector') {
-            continue
+    foreach ($trade in $trades) {
+        $ship = $trade.Ship
+        if ($variants[$ship].Count -gt 1 -and $trade.Reward -match '\sWikelo\s+(\w+)\s+Special\s*$') {
+            $ship += " ($($Matches[1]))"
         }
+        foreach ($order in $trade.Orders) {
+            if ([string]::IsNullOrWhiteSpace($order.resource)) { continue }
+            $pool = Get-SCQuestPropertyValue -Object $data.resourcePools -Name $order.resource
+            $name = if ($pool.name) { [string]$pool.name } else { [string]$order.resource }
+            if ($name -eq 'Wikelo Favor') { continue }
 
-        $vehicleRewards = @(
-            ConvertTo-SCQuestArray $contract.itemRewards |
-                Where-Object { [string]$_.itemType -eq 'vehicle' -and -not [string]::IsNullOrWhiteSpace([string]$_.name) }
-        )
-        $orders = @(ConvertTo-SCQuestArray $contract.haulingOrders)
-        if ($vehicleRewards.Count -eq 0 -or $orders.Count -eq 0) {
-            continue
-        }
-
-        $ships = @(
-            $vehicleRewards |
-                ForEach-Object { Get-SCQuestCleanWikeloShipName -Name ([string]$_.name) } |
-                Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-                Sort-Object -Unique
-        )
-        if ($ships.Count -eq 0) {
-            continue
-        }
-
-        foreach ($order in $orders) {
-            $resourceId = [string]$order.resource
-            if ([string]::IsNullOrWhiteSpace($resourceId)) {
-                continue
-            }
-
-            $resourcePool = Get-SCQuestPropertyValue -Object $data.resourcePools -Name $resourceId
-            $resourceName = if ($resourcePool -and -not [string]::IsNullOrWhiteSpace([string]$resourcePool.name)) {
-                [string]$resourcePool.name
-            }
-            else {
-                $resourceId
-            }
-            if ($resourceName -eq 'Wikelo Favor') {
-                continue
-            }
-            $amountLabel = Get-SCQuestWikeloOrderAmountLabel -Order $order
-
-            if (-not $resources.ContainsKey($resourceName)) {
-                $resources[$resourceName] = @{
-                    Name = $resourceName
-                    Ships = @{}
-                    ResourceIds = @{}
-                }
-            }
-
-            $resources[$resourceName].ResourceIds[$resourceId] = $true
-            foreach ($ship in $ships) {
-                if (-not $resources[$resourceName].Ships.ContainsKey($ship)) {
-                    $resources[$resourceName].Ships[$ship] = $amountLabel
-                }
-                elseif (-not [string]::IsNullOrWhiteSpace($amountLabel) -and [string]$resources[$resourceName].Ships[$ship] -ne $amountLabel) {
-                    $knownAmounts = @(
-                        ([string]$resources[$resourceName].Ships[$ship]).Split('/', [System.StringSplitOptions]::RemoveEmptyEntries)
-                        $amountLabel
-                    ) | Sort-Object -Unique
-                    $resources[$resourceName].Ships[$ship] = ($knownAmounts -join '/')
-                }
+            Add-SCQuestWikeloShipOrder -Resources $resources -Name $name -Ship $ship -Order $order
+            foreach ($ingredient in $inputs[$name]) {
+                Add-SCQuestWikeloShipOrder -Resources $resources -Name $ingredient.Name -Ship $ship -Order $order -Ingredient $ingredient
             }
         }
     }
@@ -904,57 +857,64 @@ function Get-SCQuestWikeloDescriptionCandidates {
     return @($candidates.ToArray() | Sort-Object -Unique)
 }
 
-function Resolve-SCQuestWikeloDescriptionKeys {
+function Get-SCQuestWikeloDescriptionIndex {
     param(
-        [Parameter(Mandatory = $true)][string]$ResourceName,
+        [Parameter(Mandatory = $true)][hashtable]$Resources,
         [Parameter(Mandatory = $true)][hashtable]$Values
     )
 
-    $keys = New-Object System.Collections.Generic.List[string]
+    $keys = @{}
     foreach ($entry in $Values.GetEnumerator()) {
         $value = (([string]$entry.Value) -replace 'Â ', ' ' -replace [string][char]0x00A0, ' ').Trim()
-        if ($value -ne $ResourceName) {
-            continue
-        }
+        if (-not $Resources.ContainsKey($value)) { continue }
 
         foreach ($candidate in Get-SCQuestWikeloDescriptionCandidates -NameKey ([string]$entry.Key)) {
             if ($Values.ContainsKey($candidate)) {
-                $keys.Add($candidate)
+                if (-not $keys.ContainsKey($value)) { $keys[$value] = @{} }
+                $keys[$value][$candidate] = $true
             }
         }
     }
 
-    return @($keys.ToArray() | Sort-Object -Unique)
+    return $keys
+}
+
+function Format-SCQuestWikeloShipLines {
+    param([hashtable]$Ships)
+
+    foreach ($name in @($Ships.Keys | Sort-Object)) {
+        $amount = $Ships[$name]
+        if ($amount) { "- $amount на $name" }
+        else { "- $name" }
+    }
 }
 
 function Format-SCQuestWikeloItemHintBlock {
     param([object[]]$Entries)
 
-    $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('<EM4>Wikelo заказы:</EM4>')
-
-    foreach ($entry in @($Entries | Sort-Object Name)) {
-        $ships = @($entry.Ships | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.Name) })
-        if ($ships.Count -eq 0) {
-            continue
+    $sections = New-Object System.Collections.Generic.List[string]
+    $ordered = @($Entries | Sort-Object Name)
+    $direct = @(
+        foreach ($entry in $ordered) {
+            Format-SCQuestWikeloShipLines -Ships $entry.Ships
         }
+    )
+    if ($direct.Count -gt 0) {
+        $sections.Add(('<EM4>Заказы Wikelo</EM4>' + '\n' + ($direct -join '\n')))
+    }
 
-        foreach ($ship in @($ships | Sort-Object Name)) {
-            $amount = [string]$ship.Amount
-            if ([string]::IsNullOrWhiteSpace($amount)) {
-                $lines.Add("- $($ship.Name)")
-            }
-            else {
-                $lines.Add("- $amount на $($ship.Name)")
-            }
+    foreach ($entry in $ordered) {
+        foreach ($craft in @($entry.Crafts.Values | Sort-Object Product)) {
+            $lines = @(
+                "<EM4>Wikelo · Крафт $($craft.Product)</EM4>"
+                if ($craft.Choice) { "На один крафт: $($craft.Choice)" }
+                Format-SCQuestWikeloShipLines -Ships $craft.Ships
+            )
+            $sections.Add(($lines -join '\n'))
         }
     }
 
-    if ($lines.Count -le 1) {
-        return ''
-    }
-
-    return ($lines.ToArray() -join '\n')
+    return ($sections.ToArray() -join '\n\n')
 }
 
 function Set-SCQuestWikeloItemHints {
@@ -995,37 +955,25 @@ function Set-SCQuestWikeloItemHints {
 
     $targets = @{}
     $unmapped = New-Object System.Collections.Generic.List[string]
+    $descriptionIndex = Get-SCQuestWikeloDescriptionIndex -Resources $wikelo.Resources -Values $Values
     foreach ($resourceName in @($wikelo.Resources.Keys | Sort-Object)) {
-        $descriptionKeys = @(Resolve-SCQuestWikeloDescriptionKeys -ResourceName ([string]$resourceName) -Values $Values)
-        if ($descriptionKeys.Count -eq 0) {
+        if (-not $descriptionIndex.ContainsKey($resourceName)) {
             $unmapped.Add([string]$resourceName)
             continue
         }
 
         $stats.mappedResources++
-        $entry = [pscustomobject]@{
-            Name = [string]$resourceName
-            Ships = @(
-                foreach ($shipName in @($wikelo.Resources[$resourceName].Ships.Keys | Sort-Object)) {
-                    [pscustomobject]@{
-                        Name = [string]$shipName
-                        Amount = [string]$wikelo.Resources[$resourceName].Ships[$shipName]
-                    }
-                }
-            )
-        }
-
-        foreach ($descriptionKey in $descriptionKeys) {
+        foreach ($descriptionKey in $descriptionIndex[$resourceName].Keys) {
             if (-not $targets.ContainsKey($descriptionKey)) {
                 $targets[$descriptionKey] = New-Object System.Collections.Generic.List[object]
             }
-            $targets[$descriptionKey].Add($entry)
+            $targets[$descriptionKey].Add($wikelo.Resources[$resourceName])
         }
     }
 
     foreach ($target in $targets.GetEnumerator()) {
         $key = [string]$target.Key
-        $block = Format-SCQuestWikeloItemHintBlock -Entries @($target.Value)
+        $block = Format-SCQuestWikeloItemHintBlock -Entries $target.Value.ToArray()
         if ([string]::IsNullOrWhiteSpace($block)) {
             continue
         }

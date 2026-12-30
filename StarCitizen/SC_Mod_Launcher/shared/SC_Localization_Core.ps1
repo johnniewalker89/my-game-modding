@@ -1,6 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 
 $script:SCLocalizationRelativePath = 'data\Localization\korean_(south_korea)\global.ini'
+. (Join-Path $PSScriptRoot 'SC_Wikelo_Item_Hints.ps1')
 
 function Get-SCFileSha256 {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -364,41 +365,6 @@ function Test-SCOperationOwnsMarker {
     return $false
 }
 
-function Get-SCWikeloItemHintBlock {
-    param([AllowEmptyString()][string]$Value)
-
-    $stopLabels = @(
-        'Крафт:',
-        'Базовые ТТХ',
-        'Базовые ТТХ \(Erkul\)',
-        'ТТХ \(Erkul\)'
-    ) -join '|'
-    $match = [regex]::Match(
-        [string]$Value,
-        '(?s)(?<block>\\n\\n<EM\d>Wikelo(?:-| )заказы:?</EM\d>.*?)(?=(?:\\n\\n(?:<EM[1-5]>)?(?:' + $stopLabels + '))|$)')
-    if (-not $match.Success) {
-        return ''
-    }
-
-    return [string]$match.Groups['block'].Value
-}
-
-function Remove-SCWikeloItemHintBlock {
-    param([AllowEmptyString()][string]$Value)
-
-    $stopLabels = @(
-        'Крафт:',
-        'Базовые ТТХ',
-        'Базовые ТТХ \(Erkul\)',
-        'ТТХ \(Erkul\)'
-    ) -join '|'
-    return [regex]::Replace(
-        [string]$Value,
-        '\\n\\n<EM\d>Wikelo(?:-| )заказы:?</EM\d>.*?(?=(?:\\n\\n(?:<EM[1-5]>)?(?:' + $stopLabels + '))|$)',
-        '',
-        [System.Text.RegularExpressions.RegexOptions]::Singleline)
-}
-
 function Merge-SCComposableModuleOperations {
     param([object[]]$Operations)
 
@@ -426,8 +392,7 @@ function Merge-SCComposableModuleOperations {
 
         $base = $baseOps[0]
         $wikelo = $wikeloOps[0]
-        $baseValue = (Remove-SCWikeloItemHintBlock -Value ([string]$base.NewValue)).TrimEnd()
-        $combinedValue = if ([string]::IsNullOrWhiteSpace($wikeloBlock)) { $baseValue } else { $baseValue + $wikeloBlock }
+        $combinedValue = Set-SCWikeloItemHintBlock -Value $base.NewValue -Block $wikeloBlock
 
         $result += [pscustomobject]@{
             ModuleId = "$($base.ModuleId)+$($wikelo.ModuleId)"
@@ -718,7 +683,8 @@ function Write-SCJsonReport {
 function New-SCGameMenuVersionOperations {
     param(
         [object]$Context,
-        [string]$LauncherVersion
+        [string]$LauncherVersion,
+        [switch]$AddLauncherStamp
     )
 
     if ([string]::IsNullOrWhiteSpace($LauncherVersion)) {
@@ -728,7 +694,7 @@ function New-SCGameMenuVersionOperations {
         throw "Invalid launcher version: $LauncherVersion"
     }
 
-    # Refresh only our existing stamp; preserve RuSC and all other menu text.
+    # Keep the original localized label when adding the English profile's stamp.
     $stampPattern = New-Object System.Text.RegularExpressions.Regex('(SC Mod Launcher:\s*)\d+\.\d+\.\d+')
     foreach ($key in @('Frontend_PU_Version,P', 'Frontend_PU_Version')) {
         if (-not $Context.Values.ContainsKey($key)) {
@@ -736,6 +702,10 @@ function New-SCGameMenuVersionOperations {
         }
         $current = [string]$Context.Values[$key]
         $updated = $stampPattern.Replace($current, ('${1}' + $LauncherVersion), 1)
+        if ($AddLauncherStamp -and -not $stampPattern.IsMatch($current)) {
+            $stamp = "SC Mod Launcher: $LauncherVersion"
+            $updated = if ($current.Length -eq 0) { $stamp } else { $current + '\n' + $stamp }
+        }
         if ($updated -ne $current) {
             [pscustomobject]@{
                 ModuleId = 'shared'
@@ -757,7 +727,8 @@ function Invoke-SCModPatchPlan {
         [string]$ScriptRoot,
         [hashtable]$SelectedOptionsByModule,
         [string]$LauncherVersion,
-        [string]$BackupDirectory
+        [string]$BackupDirectory,
+        [switch]$EnglishGameText
     )
 
     $modulesRoot = Join-Path $ScriptRoot 'modules'
@@ -768,7 +739,7 @@ function Invoke-SCModPatchPlan {
     $context | Add-Member -NotePropertyName BackupDirectory -NotePropertyValue $BackupDirectory
     $readStopwatch.Stop()
     Write-Host "Timing: apply read: $($readStopwatch.ElapsedMilliseconds) ms"
-    $sharedOperations = @(New-SCGameMenuVersionOperations -Context $context -LauncherVersion $LauncherVersion)
+    $sharedOperations = @(New-SCGameMenuVersionOperations -Context $context -LauncherVersion $LauncherVersion -AddLauncherStamp:$EnglishGameText)
 
     $moduleReports = @()
     $moduleOperations = @()
@@ -802,6 +773,10 @@ function Invoke-SCModPatchPlan {
     $mergeStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $allOperations = @(Merge-SCPatchOperations -SharedOperations $sharedOperations -ModuleOperations $moduleOperations)
     $conflicts = @(Test-SCPatchConflicts -Operations $allOperations)
+    if ($EnglishGameText -and $conflicts.Count -eq 0) {
+        . (Join-Path $ScriptRoot 'shared\SC_English_Game_Text.ps1')
+        ConvertTo-SCEnglishGameText -Operations $allOperations
+    }
     $mergeStopwatch.Stop()
     Write-Host "Timing: apply merge: $($mergeStopwatch.ElapsedMilliseconds) ms"
     $applyPreview = $null

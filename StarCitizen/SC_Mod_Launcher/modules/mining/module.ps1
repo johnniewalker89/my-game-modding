@@ -1,4 +1,5 @@
 ﻿. (Join-Path (Split-Path -Parent $PSScriptRoot) 'scmdb\SC_Crafting_Catalog.ps1')
+. (Join-Path $PSScriptRoot '..\..\shared\SC_Wikelo_Item_Hints.ps1')
 
 function Get-SCMiningPatchPlan {
     param(
@@ -2084,9 +2085,9 @@ function Write-SCMiningItemPassportCache {
         [version]$TargetPatch
     )
 
-    $wikiVersions = Get-SCMiningWikiGameVersions -Headers $Headers
-    $candidates = @(Resolve-SCMiningWikiGameVersion -CacheKey $CacheKey -Versions $wikiVersions -TargetPatch $TargetPatch -All)
+    $candidates = @(Get-SCMiningWikiPassportCandidates -CacheKey $CacheKey -Headers $Headers -TargetPatch $TargetPatch)
     $wikiVersion = $null
+    $candidateError = $null
     foreach ($candidate in $candidates) {
         $records = New-Object System.Collections.Generic.List[object]
         try {
@@ -2094,10 +2095,7 @@ function Write-SCMiningItemPassportCache {
                 $page = 1
                 $lastPage = 1
                 do {
-                    $result = Invoke-SCMiningWikiItemPage -Type ([string]$endpoint.Type) -Page $page -WikiVersion ([string]$candidate.Code) -Headers $Headers
-                    if ($null -eq $result -or -not $result.PSObject.Properties['data']) {
-                        throw 'Star Citizen Wiki returned no item data for this build.'
-                    }
+                    $result = Invoke-SCMiningWikiItemPage -Type ([string]$endpoint.Type) -Page $page -WikiVersion ([string]$candidate.Code) -Headers $Headers -UseDefaultVersion:$candidate.UseDefaultVersion
                     foreach ($item in @($result.data)) {
                         $record = ConvertTo-SCMiningWikiItemPassportRecord -Entry $item -Kind ([string]$endpoint.Kind)
                         if ($null -ne $record) {
@@ -2113,8 +2111,8 @@ function Write-SCMiningItemPassportCache {
             }
         }
         catch {
-            $status = [int]$_.Exception.Response.StatusCode
-            if ($status -in 404, 422 -or $_.Exception.Message -eq 'Star Citizen Wiki returned no item data for this build.') {
+            if (Test-SCMiningWikiCandidateError -ErrorRecord $_) {
+                if ($null -eq $candidateError -or $candidate.UseDefaultVersion) { $candidateError = $_ }
                 continue
             }
             throw
@@ -2126,6 +2124,7 @@ function Write-SCMiningItemPassportCache {
     }
 
     if ($null -eq $wikiVersion) {
+        if ($null -ne $candidateError) { throw $candidateError }
         throw 'Star Citizen Wiki returned no item passport records.'
     }
 
@@ -2227,8 +2226,48 @@ function Resolve-SCMiningWikiGameVersion {
             RequestedCode = $requestedCode
             Code = [string]$candidate.code
             Match = if ([string]$candidate.code -eq $requestedCode -and $requested.Patch -eq $TargetPatch) { 'exact' } else { 'compatible' }
+            UseDefaultVersion = $false
         }
     }
+}
+
+function Test-SCMiningWikiCandidateError {
+    param([System.Management.Automation.ErrorRecord]$ErrorRecord)
+
+    return ($ErrorRecord.Exception -is [System.IO.InvalidDataException] -or
+        [int]$ErrorRecord.Exception.Response.StatusCode -in 404, 422 -or
+        $ErrorRecord.Exception.Message -match '^curl: \(22\) The requested URL returned error: (404|422)\s*$')
+}
+
+function Get-SCMiningWikiPassportCandidates {
+    param([string]$CacheKey, [hashtable]$Headers, [version]$TargetPatch)
+
+    $requestedCode = ConvertTo-SCMiningWikiGameVersion -CacheKey $CacheKey
+    $requested = Get-SCCacheBuildParts -Version $requestedCode
+    if ($null -eq $requested) {
+        throw "Cannot resolve Wiki game version for invalid SCMDB cache key: $CacheKey"
+    }
+    $canUseDefault = $null -eq $TargetPatch -or $requested.Patch -eq $TargetPatch
+
+    $versioned = @()
+    try {
+        $versions = Get-SCMiningWikiGameVersions -Headers $Headers
+        $versioned = @(Resolve-SCMiningWikiGameVersion -CacheKey $CacheKey -Versions $versions -TargetPatch $TargetPatch -All)
+    }
+    catch {
+        if (-not ($canUseDefault -and (Test-SCMiningWikiCandidateError -ErrorRecord $_))) { throw }
+    }
+
+    $versioned | Where-Object Match -eq 'exact'
+    if ($canUseDefault) {
+        [pscustomobject]@{
+            RequestedCode = $requestedCode
+            Code = $requestedCode
+            Match = 'exact'
+            UseDefaultVersion = $true
+        }
+    }
+    $versioned | Where-Object Match -ne 'exact'
 }
 
 function Invoke-SCMiningWikiItemPage {
@@ -2236,13 +2275,32 @@ function Invoke-SCMiningWikiItemPage {
         [Parameter(Mandatory = $true)][string]$Type,
         [Parameter(Mandatory = $true)][int]$Page,
         [Parameter(Mandatory = $true)][string]$WikiVersion,
-        [hashtable]$Headers
+        [hashtable]$Headers,
+        [switch]$UseDefaultVersion
     )
 
-    $version = [uri]::EscapeDataString($WikiVersion)
     $encodedType = [uri]::EscapeDataString($Type)
-    $uri = "https://api.star-citizen.wiki/api/items?filter%5Btype%5D=$encodedType&page%5Bsize%5D=100&page%5Bnumber%5D=$Page&version=$version"
-    return (Invoke-SCMiningRemoteJson -Uri $uri -Headers $Headers -Referer 'https://api.star-citizen.wiki/')
+    $uri = "https://api.star-citizen.wiki/api/items?filter%5Btype%5D=$encodedType&page%5Bsize%5D=100&page%5Bnumber%5D=$Page"
+    if (-not $UseDefaultVersion) { $uri += '&version=' + [uri]::EscapeDataString($WikiVersion) }
+    $result = Invoke-SCMiningRemoteJson -Uri $uri -Headers $Headers -Referer 'https://api.star-citizen.wiki/'
+    if ($null -eq $result -or $null -eq $result.data) {
+        throw [System.IO.InvalidDataException]::new('Star Citizen Wiki returned no item data for this build.')
+    }
+
+    if ($UseDefaultVersion) {
+        # The default catalog follows the current Wiki build. Check each page before caching its records.
+        if ([int]$result.meta.current_page -ne $Page -or [int]$result.meta.last_page -lt $Page -or
+            (@($result.data).Count -eq 0 -and [int]$result.meta.total -ne 0)) {
+            throw [System.IO.InvalidDataException]::new("Star Citizen Wiki returned incomplete default item data for $Type, page $Page.")
+        }
+        foreach ($item in $result.data) {
+            if ([string]$item.version -ne $WikiVersion) {
+                $actualVersion = if ($item.version) { [string]$item.version } else { 'unknown' }
+                throw [System.IO.InvalidDataException]::new("Star Citizen Wiki default returned $actualVersion for $Type, page $Page. Expected $WikiVersion.")
+            }
+        }
+    }
+    return $result
 }
 
 function ConvertTo-SCMiningWikiItemPassportRecord {
@@ -5337,32 +5395,13 @@ function Get-SCMiningItemPassportBlock {
 function Get-SCMiningWikeloItemHintBlock {
     param([AllowEmptyString()][string]$Value)
 
-    $stopLabels = @(
-        [regex]::Escape((Get-SCMiningItemCraftHintLabel)),
-        [regex]::Escape((Get-SCMiningItemPassportLabel)),
-        [regex]::Escape((Get-SCMiningLegacyItemPassportLabel)),
-        [regex]::Escape((Get-SCMiningOlderItemPassportLabel))
-    ) -join '|'
-    $pattern = '(?s)(?<block>\\n\\n<EM\d>Wikelo(?:-| )заказы:?</EM\d>.*?)(?=\\n\\n(?:<EM[1-5]>)?(?:' + $stopLabels + ')|$)'
-    $match = [regex]::Match([string]$Value, $pattern)
-    if (-not $match.Success) {
-        return ''
-    }
-
-    return (Trim-SCMiningEncodedLeadingBreaks -Value ([string]$match.Groups['block'].Value))
+    return (Trim-SCMiningEncodedLeadingBreaks -Value (Get-SCWikeloItemHintBlock -Value $Value))
 }
 
 function Remove-SCMiningWikeloItemHintBlock {
     param([AllowEmptyString()][string]$Value)
 
-    $stopLabels = @(
-        [regex]::Escape((Get-SCMiningItemCraftHintLabel)),
-        [regex]::Escape((Get-SCMiningItemPassportLabel)),
-        [regex]::Escape((Get-SCMiningLegacyItemPassportLabel)),
-        [regex]::Escape((Get-SCMiningOlderItemPassportLabel))
-    ) -join '|'
-    $pattern = '\\n\\n<EM\d>Wikelo(?:-| )заказы:?</EM\d>.*?(?=\\n\\n(?:<EM[1-5]>)?(?:' + $stopLabels + ')|$)'
-    return [regex]::Replace([string]$Value, $pattern, '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    return (Remove-SCWikeloItemHintBlock -Value $Value)
 }
 
 function Remove-SCMiningItemCraftHint {

@@ -404,12 +404,12 @@
                                                                     <RowDefinition Height="*"/>
                                                                     <RowDefinition Height="Auto"/>
                                                                 </Grid.RowDefinitions>
-                                                                <TextBlock Text="РУСИФИКАТОР" Foreground="{StaticResource SignalCyan}" FontWeight="Bold"/>
+                                                                <TextBlock Text="ЛОКАЛИЗАЦИЯ" Foreground="{StaticResource SignalCyan}" FontWeight="Bold"/>
                                                                 <StackPanel Grid.Row="1" Margin="0,5,0,0">
                                                                     <TextBlock x:Name="OverviewLocalizationVersionText" Foreground="{StaticResource TextSecondary}" FontWeight="Bold" FontSize="13" LineHeight="17" TextWrapping="Wrap"/>
                                                                     <TextBlock x:Name="OverviewLocalizationStatusText" Margin="0,4,0,0" Foreground="{StaticResource TextSecondary}" FontSize="13" LineHeight="17" TextWrapping="Wrap"/>
                                                                 </StackPanel>
-                                                                <Button x:Name="OverviewUpdateLocalizationButton" AutomationProperties.AutomationId="OverviewUpdateLocalizationButton" Grid.Row="2" Style="{StaticResource LaunchCommandButton}" MinHeight="42" Width="112" HorizontalAlignment="Left" IsEnabled="False" Click="UpdateLocalization"/>
+                                                                <Button x:Name="OverviewUpdateLocalizationButton" AutomationProperties.AutomationId="OverviewUpdateLocalizationButton" Grid.Row="2" Style="{StaticResource LaunchCommandButton}" MinHeight="42" Width="112" HorizontalAlignment="Left" IsEnabled="False" Click="OverviewLocalizationAction"/>
                                                             </Grid>
                                                         </Grid>
                                                     </Grid>
@@ -913,15 +913,52 @@
                                     </Border>
                                 </ScrollViewer>
 
+                                <ScrollViewer x:Name="EnglishBackupPanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel Margin="18" HorizontalAlignment="Center">
+                                        <TextBlock x:Name="EnglishBackupStatus" TextWrapping="Wrap" TextAlignment="Center"/>
+                                        <Button x:Name="EnglishBackupRestoreButton" Content="Восстановить предыдущую локализацию"
+                                                AutomationProperties.AutomationId="EnglishBackupRestoreButton"
+                                                Style="{StaticResource LaunchCommandButton}" MinHeight="42" Margin="0,14,0,0"
+                                                HorizontalAlignment="Center" Click="RestoreEnglishGameText"/>
+                                    </StackPanel>
+                                </ScrollViewer>
+
                                 <ScrollViewer x:Name="LocalizationPanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
                                     <Border Style="{StaticResource PanelBorder}">
                                         <Grid>
                                             <Grid.RowDefinitions>
                                                 <RowDefinition Height="Auto"/>
                                                 <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
                                             </Grid.RowDefinitions>
 
-                                            <Grid Margin="0,4,0,0">
+                                            <StackPanel x:Name="GameLanguageChooser" Margin="0,0,0,18" HorizontalAlignment="Center">
+                                                <TextBlock Text="Текст игры" Foreground="{StaticResource SignalCyan}" FontWeight="Bold" HorizontalAlignment="Center"/>
+                                                <WrapPanel Margin="0,8,0,0" HorizontalAlignment="Center">
+                                                    <RadioButton x:Name="RussianGameTextOption"
+                                                                 AutomationProperties.AutomationId="RussianGameTextOption"
+                                                                 Content="Русский (RuSC)" Foreground="{StaticResource TextPrimary}"
+                                                                 GroupName="GameLanguage" Margin="0,0,18,0"
+                                                                 Checked="GameLanguageChanged"/>
+                                                    <RadioButton x:Name="EnglishGameTextOption"
+                                                                 AutomationProperties.AutomationId="EnglishGameTextOption"
+                                                                 Content="Английский" Foreground="{StaticResource TextPrimary}"
+                                                                 GroupName="GameLanguage" Checked="GameLanguageChanged"/>
+                                                </WrapPanel>
+                                            </StackPanel>
+
+                                            <StackPanel x:Name="EnglishGameTextPanel" Grid.Row="1" Visibility="Collapsed" HorizontalAlignment="Center">
+                                                <TextBlock Text="Текст игры и подсказки на английском"
+                                                           Foreground="{StaticResource TextPrimary}" FontSize="16" TextWrapping="Wrap" TextAlignment="Center"/>
+                                                <TextBlock x:Name="EnglishGameTextStatus" Margin="0,10,0,0"
+                                                           AutomationProperties.AutomationId="EnglishGameTextStatus"
+                                                           Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap" TextAlignment="Center"/>
+                                                <Button x:Name="RestoreEnglishGameTextButton" Content="Убрать подсказки"
+                                                        Style="{StaticResource LaunchCommandButton}" MinHeight="42" Margin="0,16,0,0"
+                                                        HorizontalAlignment="Center" Visibility="Collapsed" Click="RestoreEnglishGameText"/>
+                                            </StackPanel>
+
+                                            <Grid x:Name="RuScInfoPanel" Grid.Row="1" Margin="0,4,0,0">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="600"/>
                                                     <ColumnDefinition Width="*"/>
@@ -1427,7 +1464,7 @@
                                                 </StackPanel>
                                             </Grid>
 
-                                            <StackPanel Grid.Row="1"
+                                            <StackPanel x:Name="RuScActionsPanel" Grid.Row="2"
                                                         Margin="0,30,0,0"
                                                         HorizontalAlignment="Center">
                                                 <TextBlock x:Name="LocalizationStatusText"

@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private readonly List<RecipeFamilySection> _questCraftFamilySections = new();
     private readonly List<Button> _craftFamilyActionButtons = new();
     private readonly string _rootPath;
-    private const string CurrentLauncherVersion = "2.1.17";
+    private const string CurrentLauncherVersion = "2.1.18";
     private const string GitHubReleasesApiUrl = "https://api.github.com/repos/johnniewalker89/my-game-modding/releases?per_page=30";
     private const string RuScLatestReleaseApiUrl = "https://api.github.com/repos/n1ghter/StarCitizenRu/releases/latest";
     private const string RuScRawBaseUrl = "https://raw.githubusercontent.com/n1ghter/StarCitizenRu";
@@ -93,6 +93,7 @@ public partial class MainWindow : Window
         var launcherState = LoadLauncherState();
         BuildModuleCards();
         ApplyLauncherState(launcherState);
+        InitializeLanguageViews();
         AddLog(T("ready"));
         AddMetricLog(string.Format(T("modulesFound"), _modules.Count) + ".");
         AddMetricLog("Активные модули: " + string.Join("; ", _modules.Select(module => module.Name)) + ".");
@@ -134,6 +135,7 @@ public partial class MainWindow : Window
         _isApplyingLauncherState = true;
         try
         {
+            _englishSelected = state.EnglishGameText;
             if (state.Width is >= 1120 and <= 3840)
             {
                 Width = state.Width.Value;
@@ -167,6 +169,7 @@ public partial class MainWindow : Window
                 Width = Math.Max(MinWidth, bounds.Width),
                 Height = Math.Max(MinHeight, bounds.Height),
                 LivePath = LivePathBox.Text.Trim(),
+                EnglishGameText = _englishSelected,
                 SelectedOptions = GetSelectedOptions()
                     .ToDictionary(pair => pair.Key, pair => pair.Value.ToList(), StringComparer.OrdinalIgnoreCase)
             };
@@ -1598,12 +1601,13 @@ Write-Host "FAMILY_INDEX:$indexPath"
             return false;
         }
 
-        if (HasGlobalIni())
+        if (HasReadyRuSc())
         {
             return true;
         }
 
-        AddError(T("localizationMissing"));
+        AddError("Установи RuSC или выбери английский текст игры во вкладке «Локализация».");
+        ShowLocalization(this, new RoutedEventArgs());
         return false;
     }
 
@@ -1651,10 +1655,12 @@ Write-Host "FAMILY_INDEX:$indexPath"
         return File.Exists(GetGlobalIniPath());
     }
 
+    private bool HasReadyRuSc() => HasGlobalIni() && HasRuScText(GetGlobalIniPath());
+
     private bool HasLocalizationArtifacts()
     {
         return FindKnownLocalizationGlobalIniFiles().Count > 0 ||
-            File.Exists(GetLanguagesIniPath()) ||
+            OwnsRuScLanguagesIni() ||
             UserCfgHasLocalizationLines();
     }
 
@@ -1679,6 +1685,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
         var activeSlot = GetUserCfgLanguageSlot();
         return Directory.EnumerateFiles(localizationRoot, "global.ini", SearchOption.AllDirectories)
+            .Where(path => !GetLocalizationSlotName(path).Equals("english", StringComparison.OrdinalIgnoreCase))
             .Where(path => IsActiveLocalizationGlobalIni(path, activeSlot) || LooksLikeRussianLocalization(path))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
@@ -1713,6 +1720,21 @@ Write-Host "FAMILY_INDEX:$indexPath"
         }
     }
 
+    private static bool HasRuScText(string path)
+    {
+        try
+        {
+            var text = File.ReadAllText(path, Encoding.UTF8);
+            return text.Contains("Русификатор RuSC:", StringComparison.OrdinalIgnoreCase) ||
+                (text.Contains("Выбор режима", StringComparison.OrdinalIgnoreCase) &&
+                 text.Contains("Постоянная вселенная", StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     private string? GetUserCfgLanguageSlot()
     {
         var livePath = LivePathBox.Text.Trim();
@@ -1721,22 +1743,8 @@ Write-Host "FAMILY_INDEX:$indexPath"
             return null;
         }
 
-        var userCfgPath = Path.Combine(livePath, "user.cfg");
-        if (!File.Exists(userCfgPath))
-        {
-            return null;
-        }
-
-        foreach (var line in File.ReadLines(userCfgPath, Encoding.UTF8))
-        {
-            var match = Regex.Match(line, @"^\s*g_language\s*=\s*(?<slot>\S+)", RegexOptions.IgnoreCase);
-            if (match.Success)
-            {
-                return match.Groups["slot"].Value.Trim();
-            }
-        }
-
-        return null;
+        try { return EnglishLocalizationInstallation.ReadLanguage(Path.Combine(livePath, "user.cfg")); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException) { return null; }
     }
 
     private static string GetLocalizationSlotName(string globalIniPath)
@@ -1781,8 +1789,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
         link.RequestNavigate += OpenLocalLogLink;
         paragraph.Inlines.Add(link);
 
-        LogBox.Document.Blocks.Add(paragraph);
-        LogBox.ScrollToEnd();
+        AppendJournalParagraph(paragraph);
     }
 
     private void AddUriLog(string label, string uri, string? displayText = null)
@@ -1802,8 +1809,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
         link.RequestNavigate += OpenLocalLogLink;
         paragraph.Inlines.Add(link);
 
-        LogBox.Document.Blocks.Add(paragraph);
-        LogBox.ScrollToEnd();
+        AppendJournalParagraph(paragraph);
     }
 
     private void AddCacheLog(string cacheLine)
@@ -1832,8 +1838,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
         {
             Foreground = (Brush)FindResource("TextSecondary")
         });
-        LogBox.Document.Blocks.Add(paragraph);
-        LogBox.ScrollToEnd();
+        AppendJournalParagraph(paragraph);
     }
 
     private void AddInlinePathLink(Paragraph paragraph, string label, string path)
@@ -1864,7 +1869,21 @@ Write-Host "FAMILY_INDEX:$indexPath"
             });
         }
 
-        LogBox.Document.Blocks.Add(paragraph);
+        AppendJournalParagraph(paragraph);
+    }
+
+    private void AppendJournalParagraph(Paragraph paragraph)
+    {
+        var blocks = LogBox.Document.Blocks;
+        if (_backendProgressRun?.Parent is Paragraph progress && ReferenceEquals(blocks.LastBlock, progress))
+        {
+            blocks.InsertBefore(progress, paragraph);
+        }
+        else
+        {
+            blocks.Add(paragraph);
+        }
+
         LogBox.ScrollToEnd();
     }
 
@@ -1930,6 +1949,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
                 : keepFailureText
                     ? (Brush)FindResource("SignalRed")
                     : _backendProgressRun.Foreground;
+            _backendProgressRun = null;
         }
     }
 
@@ -2364,7 +2384,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
         ScreenTitleText.Text = T(titleKey);
         ScreenSubtitleText.Text = T(subtitleKey);
 
-        foreach (var panel in new[] { OverviewPanel, ModulesPanel, LocalizationPanel, BackupPanel })
+        foreach (var panel in new[] { OverviewPanel, ModulesPanel, LocalizationPanel, BackupPanel, EnglishBackupPanel })
         {
             panel.Visibility = panel == visiblePanel ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -2387,7 +2407,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
         var active = OverviewNavButton;
         if (visiblePanel == ModulesPanel) active = ModulesNavButton;
         else if (visiblePanel == LocalizationPanel) active = LocalizationNavButton;
-        else if (visiblePanel == BackupPanel) active = RestoreBackupButton;
+        else if (visiblePanel == BackupPanel || visiblePanel == EnglishBackupPanel) active = RestoreBackupButton;
 
         active.Tag = "Active";
         ApplyNavActiveVisual(active, true);
@@ -2453,6 +2473,13 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
     private void ShowBackup(object sender, RoutedEventArgs e)
     {
+        if (_englishSelected)
+        {
+            UpdateLanguageViews();
+            SetScreen("backupTitle", "backupSubtitle", EnglishBackupPanel);
+            return;
+        }
+
         RefreshBackupList();
         SetScreen("backupTitle", "backupSubtitle", BackupPanel);
     }
@@ -2493,12 +2520,18 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
     private async Task RefreshLocalizationStatusAsync(bool updateJournal = true, bool updateStatusLine = true, bool skipDuplicateLog = false)
     {
-        var installed = HasLocalizationArtifacts();
+        if (_englishSelected)
+        {
+            RefreshLocalizationStatusLocal();
+            return;
+        }
+
+        var installed = HasReadyRuSc();
         var state = LoadLocalizationState();
         SetLocalizationStatusTexts(installed, state.TagName, freshness: null, latestTag: null, extraLine: "Проверяю GitHub RuSC...");
 
         SetLocalizationControlsEnabled(false);
-        RemoveLocalizationButton.IsEnabled = installed;
+        RemoveLocalizationButton.IsEnabled = HasLocalizationArtifacts();
 
         try
         {
@@ -2884,7 +2917,8 @@ Write-Host "FAMILY_INDEX:$indexPath"
     private void RemoveLocalization(object sender, RoutedEventArgs e)
     {
         var localizationFiles = FindKnownLocalizationGlobalIniFiles();
-        if (localizationFiles.Count == 0 && !File.Exists(GetLanguagesIniPath()) && !UserCfgHasLocalizationLines())
+        var removeLanguagesIni = OwnsRuScLanguagesIni();
+        if (localizationFiles.Count == 0 && !removeLanguagesIni && !UserCfgHasLocalizationLines())
         {
             RefreshLocalizationStatusLocal();
             AddError("Следы русификатора не найдены.");
@@ -2915,7 +2949,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
             }
 
             var languagesPath = GetLanguagesIniPath();
-            if (File.Exists(languagesPath))
+            if (removeLanguagesIni && OwnsRuScLanguagesIni())
             {
                 var languagesBackup = BackupFileIfExists(languagesPath, $"languages.ini.{stamp}.localization-remove.bak");
                 Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(
@@ -2951,7 +2985,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
     private void RefreshLocalizationStatusLocal()
     {
-        var installed = HasLocalizationArtifacts();
+        var installed = HasReadyRuSc();
         var state = LoadLocalizationState();
         var latestTag = _ruScGitHubAvailable == true ? _latestRuScReleaseTag : null;
         var updateAvailable = string.IsNullOrWhiteSpace(latestTag)
@@ -2985,6 +3019,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
             : GetLocalizationOverviewFreshness(installed, tagName, latestTag);
         OverviewLocalizationVersionText.Foreground = overviewBrush;
         OverviewLocalizationStatusText.Foreground = overviewBrush;
+        UpdateLanguageViews();
     }
 
     private static string GetLocalizationOverviewFreshness(bool installed, string tagName, string latestTag)
@@ -3037,7 +3072,8 @@ Write-Host "FAMILY_INDEX:$indexPath"
         InstallLocalizationZipButton.IsEnabled = liveValid && (!installed || _ruScGitHubAvailable == false);
         UpdateLocalizationButton.IsEnabled = liveValid && installed && updateAvailable && _ruScGitHubAvailable != false;
         OverviewUpdateLocalizationButton.IsEnabled = UpdateLocalizationButton.IsEnabled;
-        RemoveLocalizationButton.IsEnabled = liveValid && installed;
+        RemoveLocalizationButton.IsEnabled = liveValid && HasLocalizationArtifacts();
+        UpdateLanguageViews();
     }
 
     private bool HasValidLivePath()
@@ -3207,18 +3243,28 @@ Write-Host "FAMILY_INDEX:$indexPath"
         return Path.Combine(LivePathBox.Text.Trim(), "data", "languages.ini");
     }
 
+    private bool OwnsRuScLanguagesIni()
+    {
+        var path = GetLanguagesIniPath();
+        var expected = LoadLocalizationState(liveOnly: true).LanguagesSha256;
+        if (string.IsNullOrWhiteSpace(expected) || !File.Exists(path))
+            return false;
+
+        try { return ComputeSha256(path).Equals(expected, StringComparison.OrdinalIgnoreCase); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     private string GetLocalizationStatePath()
     {
         return Path.Combine(_rootPath, "config", "localization-state.json");
     }
 
-    private LocalizationState LoadLocalizationState()
+    private LocalizationState LoadLocalizationState(bool liveOnly = false)
     {
         try
         {
-            var path = File.Exists(GetLiveLocalizationStatePath())
-                ? GetLiveLocalizationStatePath()
-                : GetLocalizationStatePath();
+            var liveStatePath = GetLiveLocalizationStatePath();
+            var path = liveOnly || File.Exists(liveStatePath) ? liveStatePath : GetLocalizationStatePath();
             if (!File.Exists(path))
             {
                 return new LocalizationState();
@@ -3279,6 +3325,11 @@ Write-Host "FAMILY_INDEX:$indexPath"
             return null;
         }
 
+        if (EnglishLocalizationInstallation.ReadLanguage(userCfgPath) == "english")
+        {
+            return null;
+        }
+
         var lines = File.ReadAllLines(userCfgPath, Encoding.UTF8);
         var filtered = lines
             .Where(line => !Regex.IsMatch(line, @"^\s*g_language(?:Audio)?\s*=", RegexOptions.IgnoreCase))
@@ -3306,9 +3357,14 @@ Write-Host "FAMILY_INDEX:$indexPath"
         }
 
         var userCfgPath = Path.Combine(livePath, "user.cfg");
-        return File.Exists(userCfgPath) &&
-            File.ReadLines(userCfgPath, Encoding.UTF8)
-                .Any(line => Regex.IsMatch(line, @"^\s*g_language(?:Audio)?\s*=", RegexOptions.IgnoreCase));
+        try
+        {
+            return EnglishLocalizationInstallation.ReadLanguage(userCfgPath) == LocalizationSlot;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException)
+        {
+            return false;
+        }
     }
 
     private string? GetStarCitizenRootPath()
@@ -3369,7 +3425,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
     private async void RunDryRun(object sender, RoutedEventArgs e)
     {
-        if (!EnsureLivePathSelected())
+        if (_englishOperation || !EnsureLivePathSelected())
         {
             return;
         }
@@ -3381,7 +3437,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
     private async void WarmCache(object sender, RoutedEventArgs e)
     {
-        if (!EnsureGlobalIniSelected())
+        if (_englishOperation || !EnsureLivePathSelected())
         {
             return;
         }
@@ -3391,6 +3447,17 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
     private async void RunLiveApply(object sender, RoutedEventArgs e)
     {
+        if (_englishOperation || !EnsureLivePathSelected())
+        {
+            return;
+        }
+
+        if (_englishSelected)
+        {
+            await ApplyEnglishGameTextAsync(LivePathBox.Text.Trim());
+            return;
+        }
+
         if (!EnsureGlobalIniSelected())
         {
             return;
@@ -3740,6 +3807,9 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
     private async Task RunBackendAsync(BackendRunMode mode)
     {
+        var switchToRussian = mode == BackendRunMode.LiveApply && !_englishSelected;
+        var gamePath = LivePathBox.Text.Trim();
+        GameLanguageChooser.IsEnabled = false;
         DryRunButton.IsEnabled = false;
         WarmCacheButton.IsEnabled = false;
         ApplyLiveButton.IsEnabled = false;
@@ -3793,6 +3863,12 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
             if (result.ExitCode == 0 && !string.IsNullOrWhiteSpace(result.Output))
             {
+                if (switchToRussian)
+                {
+                    ActivateRuScAfterApply(gamePath);
+                    RefreshLocalizationStatusLocal();
+                }
+
                 switch (mode)
                 {
                     case BackendRunMode.Preflight:
@@ -3805,12 +3881,11 @@ Write-Host "FAMILY_INDEX:$indexPath"
                         _miningCraftFamilyIndexRepairFailed = false;
                         RebuildModuleCardsPreservingSelection();
                         break;
+                    case BackendRunMode.LiveApply:
+                        AddLiveApplySummary(result.Output, backendStopwatch.Elapsed, diagnosticPath);
+                        break;
                     default:
-                        AddBackendSummary(result.Output, mode);
-                        if (mode == BackendRunMode.LiveApply)
-                        {
-                            AddMetricLog($"Время применения: {FormatDuration(backendStopwatch.Elapsed)}.");
-                        }
+                        AddDryRunSummary(result.Output);
                         break;
                 }
             }
@@ -3855,6 +3930,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
             RestoreLatestBackupButton.IsEnabled = true;
             RestoreSelectedBackupButton.IsEnabled = true;
             DeleteSelectedBackupButton.IsEnabled = true;
+            GameLanguageChooser.IsEnabled = true;
         }
     }
 
@@ -3865,6 +3941,8 @@ Write-Host "FAMILY_INDEX:$indexPath"
         args.Append(Quote(Path.Combine(_rootPath, "SC_Mod_Launcher.ps1")));
         args.Append(" -LivePath ");
         args.Append(Quote(LivePathBox.Text.Trim()));
+        if (_englishSelected)
+            args.Append(" -EnglishProfile");
         if (!string.IsNullOrWhiteSpace(optionsPath))
         {
             args.Append(" -SelectedOptionsJson ");
@@ -3904,34 +3982,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
             SetJournalState("Проверяю локальный cache перед применением в LIVE.");
             AddHeadingLog("Предстартовая проверка LIVE...");
             var result = await RunProcessAsync("powershell.exe", BuildBackendArguments(BackendRunMode.CachePreflight, null).ToString(), timeout: PreflightProcessTimeout);
-            if (result.ExitCode != 0)
-            {
-                var message = !string.IsNullOrWhiteSpace(result.Error) ? result.Error.Trim() : result.Output.Trim();
-                AddError(string.IsNullOrWhiteSpace(message) ? $"Предстартовая проверка завершилась с кодом {result.ExitCode}." : message);
-                return false;
-            }
-
-            var status = GetPreflightStatus(result.Output);
-            if (status.HasBlockingFailure)
-            {
-                AddPreflightSummary(result.Output);
-                AddErrorLog(status.HasCacheMissing
-                    ? "Применение в LIVE остановлено: cache не найден. Прогрей кэш."
-                    : "Применение в LIVE остановлено: global.ini или cache недоступен.");
-                return false;
-            }
-
-            if (status.HasCacheStale || status.HasDataFallback)
-            {
-                AddPreflightSummary(result.Output);
-                SetWarmCacheAttention(true);
-                if (status.HasCacheStale) AddHeadingLog("Часть cache старше 7 дней. Доступные данные можно применить.");
-            }
-
-            AddMetricLog(status.HasDataFallback
-                ? "Предстартовая проверка: OK. Часть данных — FALLBACK предыдущей версии; см. журнал."
-                : status.HasCacheStale ? "Предстартовая проверка: OK. Cache доступен." : "Предстартовая проверка: OK. Cache свежий.");
-            return true;
+            return ReportApplyPreflight(result);
         }
         catch (Exception ex)
         {
@@ -3948,6 +3999,50 @@ Write-Host "FAMILY_INDEX:$indexPath"
             RestoreSelectedBackupButton.IsEnabled = true;
             DeleteSelectedBackupButton.IsEnabled = true;
         }
+    }
+
+    private bool ReportApplyPreflight(ProcessResult result)
+    {
+        if (result.ExitCode != 0)
+        {
+            var message = !string.IsNullOrWhiteSpace(result.Error) ? result.Error.Trim() : result.Output.Trim();
+            AddError(string.IsNullOrWhiteSpace(message) ? $"Ошибка предстартовой проверки (код {result.ExitCode})." : ShortError(message));
+            return false;
+        }
+
+        var status = GetPreflightStatus(result.Output);
+        SetWarmCacheAttention(status.HasCacheIssue);
+        if (status.HasBlockingFailure)
+        {
+            AddError(status.HasCacheMissing
+                ? "Кэш модулей не найден. Прогрей кэш."
+                : "Текст игры или кэш модулей недоступен. Нажми «Проверить».");
+            return false;
+        }
+
+        if (status.HasDataFallback)
+        {
+            foreach (var line in GetBackendLines(result.Output).Where(line => line.StartsWith("Cache ", StringComparison.OrdinalIgnoreCase) &&
+                         line.Contains(": FALLBACK", StringComparison.OrdinalIgnoreCase)))
+            {
+                var name = line["Cache ".Length..line.IndexOf(':')] switch
+                {
+                    "mining item passports" => "ТТХ Wiki",
+                    "mining blueprints" => "Чертежи",
+                    "mining refinery yields" => "Бонусы переработки",
+                    "mining raw ore buy prices" => "Цены руды",
+                    var source => source
+                };
+                var version = ExtractTaggedValue(line, "source version:").Split(';', 2)[0].Trim();
+                var age = ExtractTaggedValue(line, "age:").Split(';', 2)[0].Trim();
+                AddMetricLog($"{name}: резерв {TextOrUnknown(version)} ({LocalizeAgeTokens(age)}).");
+            }
+        }
+
+        AddMetricLog(status.HasCacheStale || status.HasDataFallback
+            ? "Предстартовая проверка: OK. Пора прогреть кэш."
+            : "Предстартовая проверка: OK. Кэш свежий.");
+        return true;
     }
 
     private static string Quote(string value) => '"' + value.Replace("\"", "\\\"") + '"';
@@ -4099,7 +4194,51 @@ Write-Host "FAMILY_INDEX:$indexPath"
         }
     }
 
-    private void AddBackendSummary(string output, BackendRunMode mode)
+    private void AddLiveApplySummary(string output, TimeSpan elapsed, string diagnosticPath,
+        bool? englishChanged = null, string? englishBackup = null)
+    {
+        var lines = GetBackendLines(output);
+        string FindValue(string prefix) => lines.LastOrDefault(line => line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))?
+            .Substring(prefix.Length).Trim() ?? "";
+
+        var profile = englishChanged.HasValue ? "английский" : "RuSC";
+        var conflicts = FindValue("Conflicts:");
+        var hasConflicts = int.TryParse(conflicts, out var conflictCount) && conflictCount > 0;
+        var wrote = englishChanged ?? FindValue("Write succeeded:").Equals("True", StringComparison.OrdinalIgnoreCase);
+        var unchanged = englishChanged == false || FindValue("Changed lines:") == "0";
+        var outcome = wrote ? $"записано {TextOrUnknown(FindValue("Operations:"))} правок"
+            : unchanged && !hasConflicts ? "уже применено"
+            : "запись не выполнена";
+        AddMetricLog($"Применение в LIVE ({profile}): {outcome}, конфликтов {TextOrUnknown(conflicts)} · {FormatDuration(elapsed)}.");
+
+        var backup = englishBackup ?? FindValue("Backup:");
+        if (!string.IsNullOrWhiteSpace(backup) && !englishChanged.HasValue)
+        {
+            WriteBackupMetadata(backup);
+        }
+        var report = FindValue("Report:");
+        var links = CreateJournalParagraph(JournalLineKind.Metric);
+        if (!string.IsNullOrWhiteSpace(backup))
+        {
+            AddInlinePathLink(links, "Backup", backup);
+            links.Inlines.Add(new Run(" · "));
+        }
+        if (!string.IsNullOrWhiteSpace(report))
+        {
+            AddInlinePathLink(links, "Отчёт", report);
+            links.Inlines.Add(new Run(" · "));
+        }
+        AddInlinePathLink(links, string.IsNullOrWhiteSpace(report) ? "Отчёт" : "Диагностика", diagnosticPath);
+        AppendJournalParagraph(links);
+
+        var failed = hasConflicts || (!wrote && !unchanged);
+        SetJournalState(hasConflicts ? "Применение остановлено из-за конфликтов."
+            : failed ? "Запись в LIVE не выполнена."
+            : wrote ? "Подсказки применены в LIVE."
+            : "Выбранные подсказки уже применены.", failed);
+    }
+
+    private void AddDryRunSummary(string output)
     {
         var lines = GetBackendLines(output);
 
@@ -4120,9 +4259,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
 
         var operations = FindValue("Operations:");
         var conflicts = FindValue("Conflicts:");
-        var backup = FindValue("Backup:");
         var report = FindValue("Report:", last: true);
-        var writeSucceeded = FindValue("Write succeeded:");
         var miningModule = lines.FirstOrDefault(line => line.StartsWith("Module Майнинг", StringComparison.OrdinalIgnoreCase)) ?? "";
         var planetDescriptions = FindValue("Planet descriptions:");
         var itemCraftHints = FindValue("Item craft hints:");
@@ -4133,21 +4270,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
         var questTitles = FindValue("Quest titles:");
         var wikeloHints = FindValue("Wikelo item hints:");
 
-        var modeLabel = mode switch
-        {
-            BackendRunMode.DryRun => "СКАН",
-            _ => "LIVE APPLY"
-        };
-        AddMetricLog($"{modeLabel}: {TextOrUnknown(operations)} правок, конфликтов {TextOrUnknown(conflicts)}.");
-
-        if (!string.IsNullOrWhiteSpace(writeSucceeded))
-        {
-            var writeLabel = mode == BackendRunMode.LiveApply ? "LIVE" : "проверки";
-            var noChanges = int.TryParse(operations, out var count) && count == 0;
-            var writeStatus = writeSucceeded.Equals("True", StringComparison.OrdinalIgnoreCase)
-                ? "OK" : noChanges ? "не требовалась (изменений нет)" : "не выполнена";
-            AddMetricLog($"Запись {writeLabel}: {writeStatus}.");
-        }
+        AddMetricLog($"СКАН: {TextOrUnknown(operations)} правок, конфликтов {TextOrUnknown(conflicts)}.");
 
         if (!string.IsNullOrWhiteSpace(miningModule))
         {
@@ -4179,23 +4302,13 @@ Write-Host "FAMILY_INDEX:$indexPath"
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(backup))
-        {
-            WriteBackupMetadata(backup);
-            AddPathLog("Backup", backup);
-        }
         if (!string.IsNullOrWhiteSpace(report))
         {
             AddPathLog("Отчёт", report);
         }
 
         var hasConflicts = int.TryParse(conflicts, out var conflictCount) && conflictCount > 0;
-        var cleanMessage = mode == BackendRunMode.LiveApply
-            ? (int.TryParse(operations, out var appliedCount) && appliedCount == 0
-                ? "LIVE уже содержит выбранные подсказки. Изменений нет."
-                : "Применение в LIVE завершено. Backup сохранён.")
-            : "Контур чист. Можно применять в LIVE.";
-        SetJournalState(hasConflicts ? "ХЬЮСТОН, У НАС ПРОБЛЕМА: есть конфликт модулей." : cleanMessage, hasConflicts);
+        SetJournalState(hasConflicts ? "ХЬЮСТОН, У НАС ПРОБЛЕМА: есть конфликт модулей." : "Контур чист. Можно применять в LIVE.", hasConflicts);
     }
 
     private static string TextOrUnknown(string value) => string.IsNullOrWhiteSpace(value) ? "?" : value;
@@ -5158,6 +5271,9 @@ public sealed class LauncherState
 
     [JsonPropertyName("livePath")]
     public string LivePath { get; set; } = "";
+
+    [JsonPropertyName("englishGameText")]
+    public bool EnglishGameText { get; set; }
 
     [JsonPropertyName("selectedOptions")]
     public Dictionary<string, List<string>> SelectedOptions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
