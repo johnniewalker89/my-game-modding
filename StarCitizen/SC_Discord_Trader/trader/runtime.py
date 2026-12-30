@@ -17,6 +17,7 @@ from trader.discord_health import DiscordBackoff, DiscordHttpErrorFilter, ERROR_
 from trader.diagnostics import status_path, write_status
 from trader.listings import ListingService
 from trader.marketplace import DemoMarketplace, MarketError, UexMarketplace
+from trader.polling import LivePolling
 from trader.service import DemoSink, TraderService
 from trader.search_photos import ListingPhotos
 from trader.store import Store, Vault
@@ -24,7 +25,7 @@ from trader.translation import Translator
 
 # Категория существующих эксплуатационных сообщений сохраняется после переноса.
 LOGGER = logging.getLogger("trader.app")
-POLL_SECONDS = 5
+POLL_SECONDS = 3
 STATUS_SECONDS = 60
 
 
@@ -75,6 +76,7 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
         market = UexMarketplace(client, settings.uex_app_token, settings.send_mode,
                                 catalog_store=store) if bot else DemoMarketplace(store)
         service = TraderService(store, vault, market, translator, bot or DemoSink())
+        live_polling = LivePolling(service, bot.is_ready) if bot else None
         if bot:
             bot.service = service
             bot.listings = ListingService(service, settings.listing_mode)
@@ -93,7 +95,7 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
                 LOGGER.error("Discord не запущен error_type=%s", type(exc).__name__)
 
         async def poll() -> None:
-            """Сверяет аккаунты после готовности Discord и ждёт между полными проходами."""
+            """По готовности Discord запускает независимые проверки с периодом POLL_SECONDS."""
             nonlocal cleanup_at, cleanup_error
             next_cleanup = 0.0
             while True:
@@ -109,6 +111,11 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
                         LOGGER.warning("Локальная очистка не выполнена error_type=%s", type(exc).__name__)
                 if bot and not bot.is_ready():
                     await asyncio.sleep(2)
+                    continue
+                if live_polling:
+                    started = time.monotonic()
+                    live_polling.tick()
+                    await asyncio.sleep(max(0, POLL_SECONDS - (time.monotonic() - started)))
                     continue
                 for account in store.all("account"):
                     if not account.get("secret"):
@@ -169,7 +176,8 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
             oldest = scans["uex_oldest_success_at"]
             pending = scans["uex_checked"] < scans["uex_accounts"]
             stale_scan = bool(oldest and now - oldest > 300)
-            degraded = (bool(scans["uex_errors"]) or pending or stale_scan or cleanup_error or backup_error
+            degraded = (bool(scans["uex_errors"]) or scans["uex_quota"].get("paused_apps") or pending
+                        or stale_scan or cleanup_error or backup_error
                         or (bot is not None and not connected) or recent_http_error
                         or (discord_http and discord_http.get("paused_until", 0) > now))
             state = "ok"
@@ -235,6 +243,8 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             try:
+                if live_polling:
+                    await live_polling.close()
                 if bot:
                     await bot.close()
             finally:

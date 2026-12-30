@@ -6,13 +6,29 @@ import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
-from trader.marketplace import DemoMarketplace, MarketError, UexMarketplace
+from trader.marketplace import LISTING_CACHE_SECONDS, DemoMarketplace, MarketError, UexMarketplace
 from trader.store import Store, Vault
 from trader.translation import TranslationError, Translator
 
 LOGGER = logging.getLogger(__name__)
+HISTORY_SECONDS = 600
+NEW_LISTING_TIMEOUT = 3
+
+
+@dataclass
+class DealCheck:
+    """Одна сверка сделки из последнего списка UEX, без текстов и ключей."""
+
+    deal_id: str
+    row: dict[str, Any]
+    own_closed: bool
+    peer_closed: bool
+    history: bool
+    listing: bool
+    urgent: bool
+    superseded: bool = False
 
 
 class Sink(Protocol):
@@ -117,6 +133,7 @@ class TraderService:
         self._scan_locks: dict[str, asyncio.Lock] = {}
         self.last_error: str | None = None
         self.scan_status: dict[str, dict[str, Any]] = {}
+        self.schedule: Callable[[dict, list[DealCheck]], None] | None = None
         for message in store.all("message"):
             if message["status"] == "sending":
                 message["status"] = "unknown"
@@ -222,6 +239,7 @@ class TraderService:
         account["secret"] = None
         account["app_token"] = None
         self.store.put("account", account)
+        self.scan_status.pop(owner_id, None)
         return True
 
     async def deal(self, owner_id: str, deal_id: str) -> dict[str, Any]:
@@ -297,30 +315,36 @@ class TraderService:
     def is_scanning(self, owner_id: str) -> bool:
         """Сообщает интерфейсу о текущей автоматической загрузке своего аккаунта."""
         lock = self._scan_locks.get(owner_id)
-        return bool(lock and lock.locked())
+        return bool(lock and lock.locked() or self.scan_status.get(owner_id, {}).get("pending"))
 
     @asynccontextmanager
     async def _observe_scan(self, owner_id: str):
         """Запоминает исход реальной сверки owner_id без текста ошибок или пользовательских данных."""
         state = self.scan_status.setdefault(owner_id, {})
         try:
-            yield
+            yield state
         except Exception as exc:
             quota = isinstance(exc, MarketError) and str(exc) in {"requests_limit_reached", "uex_http_429"}
             state["error"] = "requests_limit_reached" if quota else type(exc).__name__
             raise
         else:
             state["success_at"] = time.time()
-            state["error"] = "listing_status_unavailable" if self.last_error == "UEX: listing_status_unavailable" else None
+            state["error"] = None
 
     def diagnostics(self) -> dict[str, Any]:
         """Возвращает только агрегаты подключений и сверок; не раскрывает владельцев, ключи и тексты."""
         owners = [row["owner_id"] for row in self.store.all("account") if row.get("secret")]
         states = [self.scan_status.get(owner, {}) for owner in owners]
         successes = [state["success_at"] for state in states if state.get("success_at")]
+        errors = {state["error"] for state in states if state.get("error")}
+        for state in states:
+            errors.update(state.get("deal_errors", {}).values())
         return {"uex_accounts": len(owners), "uex_checked": len(successes),
+                "uex_quota": self.market.quota_status() if isinstance(self.market, UexMarketplace) else {},
                 "uex_oldest_success_at": min(successes) if successes else None,
-                "uex_errors": sorted({state["error"] for state in states if state.get("error")})}
+                "uex_slowest_list_ms": max((state.get("list_ms", 0) for state in states), default=0),
+                "uex_pending": sum(state.get("pending", 0) for state in states),
+                "uex_errors": sorted(errors)}
 
     async def current_deals(self, owner_id: str) -> list[dict[str, Any]]:
         """Показывает свои открытые переписки с историей, исключая пустые записи UEX."""
@@ -332,95 +356,201 @@ class TraderService:
                  and (deal.get("thread_id") or deal["id"] in conversations)]
         return sorted(deals, key=lambda deal: -float(deal["modified"] or 0))
 
+    def _plan(self, account: dict, rows: list[dict], force: bool) -> list[DealCheck]:
+        """Сравнивает список UEX с сохранёнными сделками. При force читает все доступные истории."""
+        owner = account["owner_id"]
+        saved = {deal["id"]: deal for deal in self.store.all("deal", owner)}
+        now = time.time()
+        checks = []
+        for row in rows:
+            deal_id = stable_id(owner, account["username"], str(row["id"]))
+            old = saved.get(deal_id, {})
+            advertiser = bool(row["is_listing_advertiser"])
+            own_closed = bool(row.get("date_closed") if advertiser else row.get("date_closed_client"))
+            peer_closed = bool(row.get("date_closed_client") if advertiser else row.get("date_closed"))
+            closed = own_closed or peer_closed
+            if closed and old.get("archived"):
+                continue
+            changed = old.get("modified") != row.get("date_modified", 0)
+            closure = (own_closed, peer_closed) != (old.get("own_closed", False), old.get("peer_closed", False))
+            archive = closed and old.get("thread_id")
+            added = row.get("date_added") or 0
+            first_message = (not closed and old.get("current") is True and not old.get("thread_id")
+                             and added > account["since"] and now - added < HISTORY_SECONDS)
+            pending = old.get("sync_pending", False)
+            history = bool(force or changed or closure or archive or first_message or pending
+                           or now - old.get("checked_at", 0) >= HISTORY_SECONDS)
+            # При первом подключении старый архив уступает новым сообщениям.
+            last_activity = max(row.get("date_modified") or 0, added)
+            recent = not last_activity or last_activity > account["since"]
+            urgent = bool(first_message or (pending and not closed) or ((changed or closure) and (old or recent)))
+            listing_due = now - old.get("listing_checked_at", 0) >= LISTING_CACHE_SECONDS
+            listing = not closed and (force or not self.schedule or not old or "closed_at" in old
+                                      or (listing_due and not urgent))
+            if history or listing:
+                checks.append(DealCheck(deal_id, row, own_closed, peer_closed, history, listing, urgent))
+        return checks
+
+    def _check_connection(self, account: dict) -> None:
+        """Прерывает работу по старым ключам после отключения или переподключения владельца."""
+        current = self.store.get("account", account["owner_id"])
+        if self._active_connection_revision(current) != self._active_connection_revision(account):
+            raise PermissionError("Подключение UEX изменилось")
+
     async def scan(self, owner_id: str, *, force: bool = False) -> int:
-        """Сверяет сделки аккаунта; даты оптимизируют чтение, полная сверка — раз в 10 минут."""
+        """Загружает один список. В live отдаёт работу очередям, при force ждёт полную сверку."""
         lock = self._scan_locks.setdefault(owner_id, asyncio.Lock())
         if lock.locked():
             return 0
-        async with lock, self._observe_scan(owner_id):
+        async with lock, self._observe_scan(owner_id) as state:
             account = await self.account(owner_id, refresh_access=force)
-            secret = self.vault.decrypt(account["secret"])
             market = self.market_for(account)
-            rows = await market.negotiations(account, secret)
+            started = time.monotonic()
+            rows = await market.negotiations(account, self.vault.decrypt(account["secret"]))
+            self._check_connection(account)
+            state["list_ms"] = round((time.monotonic() - started) * 1000)
+            checks = self._plan(account, rows, force)
+            if self.schedule and not force:
+                self.schedule(account, checks)
+                return 0
             processed = 0
-            unknown_listing_status = False
-            listing_visibility: dict[str, bool | None] = {}
-            for row in rows:
-                external_id = str(row["id"])
-                deal_id = stable_id(owner_id, account["username"], external_id)
-                async with self._deal_locks.setdefault(deal_id, asyncio.Lock()):
-                    old = self.store.get("deal", deal_id) or {}
-                    advertiser = bool(row["is_listing_advertiser"])
-                    own_closed = bool(row.get("date_closed") if advertiser else row.get("date_closed_client"))
-                    peer_closed = bool(row.get("date_closed_client") if advertiser else row.get("date_closed"))
-                    closed = own_closed or peer_closed
-                    listing_id = str(row["id_listing"])
-                    current = False
-                    if not own_closed and not peer_closed:
-                        if listing_id not in listing_visibility:
-                            try:
-                                listing_visibility[listing_id] = await market.listing_active(listing_id, refresh=force)
-                            except MarketError:
-                                listing_visibility[listing_id] = None
-                        current = listing_visibility[listing_id]
-                        if current is None:
-                            unknown_listing_status = True
-                            LOGGER.warning("Не проверена актуальность объявления deal=%s", deal_id)
-                    operation = market.listing_operation(listing_id) or old.get("listing_operation")
-                    trade_type = owner_trade_type(advertiser, operation)
-                    direction = {"WTB": "buy", "WTS": "sell", "WTT": "trade", "WTR": "rent"}.get(trade_type)
-                    deal = {**old, "id": deal_id, "owner_id": owner_id, "account": account["username"],
-                            "external_id": external_id, "listing_id": str(row["id_listing"]),
-                            "negotiation_hash": row.get("hash", old.get("negotiation_hash")),
-                            "listing_slug": row.get("listing_slug", old.get("listing_slug")),
-                            "listing_operation": operation, "trade_type": trade_type,
-                            "quality": market.listing_quality(listing_id) if current is True else old.get("quality"),
-                            "price": market.listing_price(listing_id) if current is True else old.get("price"),
-                            "current": current, "title": row["listing_title"],
-                            "peer": row["client_username"] if advertiser else row["advertiser_username"],
-                            "direction": direction or old.get("direction", "unknown"),
-                            "own_closed": own_closed, "peer_closed": peer_closed,
-                            "modified": row.get("date_modified", 0)}
-                    if closed:
-                        deal.setdefault("closed_at", time.time())
-                    else:
-                        deal.pop("closed_at", None)
-                    self.store.put("deal", deal)
-                    if closed and old.get("archived"):
-                        continue
-                    stale = time.time() - old.get("checked_at", 0) >= 600
-                    recent_empty = (current is True and not old.get("thread_id")
-                                    and row.get("date_added", 0) > account["since"]
-                                    and time.time() - row["date_added"] < 600)
-                    newly_closed = closed and not (old.get("own_closed") or old.get("peer_closed"))
-                    needs_archive = closed and deal.get("thread_id") and not old.get("archived")
-                    if not (force or stale or recent_empty or newly_closed or needs_archive or old.get("modified") != deal["modified"]):
-                        continue
-                    messages = await market.messages(account, secret, external_id)
-                    sent_remote_ids = {str(message["remote_id"]) for message in self.store.all("message", owner_id)
-                                       if message["deal_id"] == deal_id and message["source"] == "outgoing"
-                                       and message.get("remote_id")}
-                    for item in sorted(messages, key=lambda m: (m.get("date_added", 0), str(m["id"]))):
-                        processed += await self._incoming(account, deal, item, sent_remote_ids)
-                    deal["checked_at"] = time.time()
-                    if closed and deal.get("thread_id"):
-                        awaiting_delivery = sum(
-                            message["deal_id"] == deal_id and message["source"] == "incoming"
-                            and message["status"] in {"pending", "translation_failed"}
-                            for message in self.store.all("message", owner_id))
-                        if awaiting_delivery:
-                            LOGGER.warning("Архив отложен: ожидает доставки входящих deal=%s count=%s", deal_id, awaiting_delivery)
-                        else:
-                            await self.sink.archive(deal)
-                            deal["archived"] = True
-                            deal["paused"] = False
-                    self.store.put("deal", deal)
-            self.last_error = "UEX: listing_status_unavailable" if unknown_listing_status else None
+            visibility = {}
+            state["deal_errors"] = {}
+            for check in checks:
+                processed += await self.sync_deal(account, check, force=force, visibility=visibility)
+            self.last_error = "UEX: listing_status_unavailable" if state["deal_errors"] else None
             return processed
 
+    async def _read_history(self, account: dict, check: DealCheck, *, background: bool) -> tuple[list[dict], float, int]:
+        """Читает историю с учётом приоритета, возвращает время получения и длительность в мс."""
+        self._check_connection(account)
+        market = self.market_for(account)
+        secret = self.vault.decrypt(account["secret"])
+        external_id = str(check.row["id"])
+        started = time.monotonic()
+        if background and isinstance(market, UexMarketplace):
+            messages = await market.messages(account, secret, external_id, background=True)
+        else:
+            messages = await market.messages(account, secret, external_id)
+        return messages, time.time(), round((time.monotonic() - started) * 1000)
+
+    async def _listing_status(self, market: UexMarketplace | DemoMarketplace, check: DealCheck,
+                              force: bool) -> bool | None:
+        """Для новой переписки ограничивает ожидание необязательной карточки товара."""
+        timeout = NEW_LISTING_TIMEOUT if self.schedule and check.urgent and not force else None
+        try:
+            async with asyncio.timeout(timeout):
+                return await market.listing_active(str(check.row["id_listing"]), refresh=force)
+        except TimeoutError:
+            LOGGER.warning("Карточка отложена до фоновой проверки deal=%s", check.deal_id)
+        except MarketError as exc:
+            if str(exc) in {"requests_limit_reached", "uex_http_429"}:
+                raise
+            LOGGER.warning("Не проверена актуальность объявления deal=%s", check.deal_id)
+        return None
+
+    async def sync_deal(self, account: dict, check: DealCheck, *, force: bool = False,
+                        visibility: dict[str, bool | None] | None = None) -> int:
+        """Обновляет одну сделку. При полной сверке visibility разделяет ответы для одной карточки."""
+        owner = account["owner_id"]
+        self._check_connection(account)
+        errors = self.scan_status[owner].setdefault("deal_errors", {})
+        market = self.market_for(account)
+        row = check.row
+        listing_id = str(row["id_listing"])
+        current = None
+        if check.listing:
+            if visibility is None:
+                visibility = {}
+            if listing_id not in visibility:
+                visibility[listing_id] = await self._listing_status(market, check, force)
+            current = visibility[listing_id]
+
+        # Медленное чтение в фоне не занимает блокировку, нужную ответу в Discord.
+        if check.superseded:
+            return 0
+        history = None
+        if check.history and not check.urgent and self.schedule and not force:
+            history = await self._read_history(account, check, background=True)
+        async with self._deal_locks.setdefault(check.deal_id, asyncio.Lock()):
+            if check.superseded:
+                return 0
+            self._check_connection(account)
+            old = self.store.get("deal", check.deal_id) or {}
+            closed = check.own_closed or check.peer_closed
+            if not check.listing and not closed:
+                current = old.get("current")
+            operation = market.listing_operation(listing_id) or old.get("listing_operation")
+            advertiser = bool(row["is_listing_advertiser"])
+            trade_type = owner_trade_type(advertiser, operation)
+            direction = {"WTB": "buy", "WTS": "sell", "WTT": "trade", "WTR": "rent"}.get(trade_type)
+            deal = {**old, "id": check.deal_id, "owner_id": owner, "account": account["username"],
+                    "external_id": str(row["id"]), "listing_id": listing_id,
+                    "negotiation_hash": row.get("hash", old.get("negotiation_hash")),
+                    "listing_slug": row.get("listing_slug", old.get("listing_slug")),
+                    "listing_operation": operation, "trade_type": trade_type,
+                    "current": False if closed else current, "title": row["listing_title"],
+                    "peer": row["client_username"] if advertiser else row["advertiser_username"],
+                    "direction": direction or old.get("direction", "unknown"),
+                    "own_closed": check.own_closed, "peer_closed": check.peer_closed,
+                    "modified": row.get("date_modified", 0)}
+            if check.listing and current is not None:
+                deal["listing_checked_at"] = time.time()
+                if current is True:
+                    deal["quality"] = market.listing_quality(listing_id)
+                    deal["price"] = market.listing_price(listing_id)
+            if closed:
+                deal.setdefault("closed_at", time.time())
+            else:
+                deal.pop("closed_at", None)
+                deal.pop("archived", None)
+            if check.history:
+                deal["sync_pending"] = True
+            self.store.put("deal", deal)
+            processed = 0
+            if check.history:
+                if history is None:
+                    history = await self._read_history(account, check, background=False)
+                self._check_connection(account)
+                messages, received, history_ms = history
+                processed = await self._sync_history(account, deal, messages, received)
+                if processed:
+                    LOGGER.info("История UEX получена deal=%s history_ms=%s delivered=%s", check.deal_id, history_ms, processed)
+            if not closed and current is None:
+                errors[check.deal_id] = "listing_status_unavailable"
+            else:
+                errors.pop(check.deal_id, None)
+            return processed
+
+    async def _sync_history(self, account: dict, deal: dict, messages: list[dict], received: float) -> int:
+        """Доставляет историю, полученную в момент received, и архивирует завершённую ветку."""
+        owner = account["owner_id"]
+        sent_remote_ids = set()
+        if any(item.get("user_username") == account["username"] for item in messages):
+            sent_remote_ids = {str(message["remote_id"]) for message in self.store.all("message", owner)
+                               if message["deal_id"] == deal["id"] and message["source"] == "outgoing"
+                               and message.get("remote_id")}
+        processed = 0
+        for item in sorted(messages, key=lambda m: (m.get("date_added", 0), str(m["id"]))):
+            processed += await self._incoming(account, deal, item, sent_remote_ids, received=received)
+        if (deal["own_closed"] or deal["peer_closed"]) and deal.get("thread_id"):
+            awaiting = sum(message["deal_id"] == deal["id"] and message["source"] == "incoming"
+                           and message["status"] in {"pending", "translation_failed"}
+                           for message in self.store.all("message", owner))
+            if awaiting:
+                LOGGER.warning("Архив отложен: ожидает доставки входящих deal=%s count=%s", deal["id"], awaiting)
+            else:
+                await self.sink.archive(deal)
+                deal["archived"] = True
+                deal["paused"] = False
+        deal["checked_at"] = time.time()
+        deal.pop("sync_pending", None)
+        self.store.put("deal", deal)
+        return processed
+
     async def _incoming(self, account: dict[str, Any], deal: dict[str, Any],
-                        remote: dict[str, Any], sent_remote_ids: set[str]) -> int:
-        """Переносит сообщение UEX; sent_remote_ids исключает эхо ответов, отправленных ботом."""
+                        remote: dict[str, Any], sent_remote_ids: set[str], *, received: float | None = None) -> int:
+        """Исключает эхо по sent_remote_ids и измеряет доставку от получения истории received."""
         if remote.get("event") or not remote.get("message"):
             return 0
         message_id = stable_id(deal["id"], "incoming", str(remote["id"]))
@@ -449,6 +579,7 @@ class TraderService:
             self.store.put("message", record)
         language = None
         record["translated"] = ""
+        started = time.monotonic()
         if self.conversation_preferences(account["owner_id"]).translation_enabled:
             try:
                 translated = await self.translator.translate_incoming(
@@ -462,8 +593,10 @@ class TraderService:
                 return 0
             record["translated"] = translated.text
             language = translated.language
+        translated_at = time.monotonic()
         record["show_original"] = bool(record["translated"] and record["translated"] != record["original"])
         current = await self.account(account["owner_id"])
+        self._check_connection(account)
         if current["username"] != deal["account"]:
             raise PermissionError("Подключён другой аккаунт UEX")
         deal["thread_id"] = await self.sink.thread(deal)
@@ -485,7 +618,13 @@ class TraderService:
             deal["peer_language"] = language
             deal["peer_language_order"] = list(language_order)
             self.store.put("deal", deal)
-        LOGGER.info("Входящее доставлено deal=%s message=%s", deal["id"], record["id"])
+        created = record["created_at"]
+        fetched = received or time.time()
+        age = round((fetched - created) * 1000) if created else None
+        total = round((time.time() - created) * 1000) if created else None
+        translate_ms = round((translated_at - started) * 1000)
+        discord_ms = round((time.monotonic() - translated_at) * 1000)
+        LOGGER.info("Входящее доставлено deal=%s message=%s age_at_fetch_ms=%s translate_ms=%s discord_ms=%s total_ms=%s", deal["id"], record["id"], age, translate_ms, discord_ms, total)
         return 1
 
     async def reply(self, owner_id: str, deal_id: str, external_id: str, text: str) -> dict[str, Any]:

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import time
 import uuid
@@ -14,6 +15,7 @@ import httpx
 from trader.store import Store
 
 LOGGER = logging.getLogger(__name__)
+LISTING_CACHE_SECONDS = 600
 
 
 def _price_fields(listing: dict[str, Any]) -> dict[str, str] | None:
@@ -52,7 +54,12 @@ class UexMarketplace:
         self.production = send_mode == "production"
         self.interval = interval
         self._rate_lock = asyncio.Lock()
+        self._waiting: dict[object, int] = {}
         self._next_request = 0.0
+        self._paused_until = 0.0
+        self._quota_delay = 0.0
+        self.quota_hits = 0
+        self.quota_remaining: int | None = None
         self._listing_cache: dict[str, tuple[float, bool]] = {}
         self._listing_operations: dict[str, str] = {}
         self._listing_qualities: dict[str, int | None] = {}
@@ -72,14 +79,63 @@ class UexMarketplace:
                 self.interval, catalog_store=self._catalog_store)
         return self._app_clients[key]
 
+    @property
+    def paused_seconds(self) -> float:
+        """Возвращает оставшееся время паузы этого приложения в секундах."""
+        return max(0.0, self._paused_until - time.monotonic())
+
+    def quota_status(self) -> dict:
+        """Возвращает агрегаты по приложениям процесса без идентификаторов и токенов."""
+        clients = [self, *self._app_clients.values()]
+        remaining = [client.quota_remaining for client in clients if client.quota_remaining is not None]
+        return {"paused_apps": sum(client.paused_seconds > 0 for client in clients),
+                "limit_hits": sum(client.quota_hits for client in clients),
+                "lowest_remaining": min(remaining, default=None)}
+
+    def _pause(self, response: httpx.Response) -> None:
+        """Учитывает Retry-After и увеличивает паузу при повторном отказе UEX."""
+        try:
+            retry = float(response.headers.get("Retry-After", "0"))
+        except ValueError:
+            retry = 0
+        self.quota_hits += 1
+        self._quota_delay = min(900, max(30, self._quota_delay * 2))
+        delay = max(self._quota_delay, retry if math.isfinite(retry) else 0)
+        self._paused_until = max(self._paused_until, time.monotonic() + delay)
+        LOGGER.warning("Квота UEX исчерпана http=%s pause_seconds=%.1f", response.status_code, delay)
+
+    async def _reserve(self, priority: int) -> None:
+        """Выдаёт один слот токена. Меньшее число идёт первым, равные ждут по порядку."""
+        ticket = object()
+        self._waiting[ticket] = priority
+        try:
+            while True:
+                async with self._rate_lock:
+                    if self.paused_seconds:
+                        raise MarketError("requests_limit_reached")
+                    await asyncio.sleep(max(0, self._next_request - time.monotonic()))
+                    if self.paused_seconds:
+                        raise MarketError("requests_limit_reached")
+                    # За время ожидания слота мог прийти ответ игрока.
+                    if min(self._waiting, key=self._waiting.get) is ticket:
+                        self._next_request = time.monotonic() + self.interval
+                        return
+        finally:
+            del self._waiting[ticket]
+
     async def _request(self, method: str, resource: str, secret: str | None,
-                       **kwargs: Any) -> Any:
+                       *, background: bool = False, **kwargs: Any) -> Any:
         """Ограничивает частоту; GET допускает повторы, POST автоматически не повторяет."""
         attempts = 3 if method == "GET" else 1
+        priority = 2
+        if resource == "marketplace_negotiations_messages" and method == "POST":
+            priority = 0
+        elif resource == "marketplace_negotiations":
+            priority = 1
+        elif background:
+            priority = 3
         for attempt in range(attempts):
-            async with self._rate_lock:
-                await asyncio.sleep(max(0, self._next_request - time.monotonic()))
-                self._next_request = time.monotonic() + self.interval
+            await self._reserve(priority)
             try:
                 headers = {"Authorization": f"Bearer {self.app_token}"}
                 if secret is not None:
@@ -95,7 +151,13 @@ class UexMarketplace:
                     await asyncio.sleep(2 ** attempt)
                     continue
                 raise MarketError("uex_network", uncertain=method in {"POST", "DELETE"}) from exc
-            if method == "GET" and (response.status_code == 429 or response.status_code >= 500):
+            remaining = response.headers.get("x-ratelimit-remaining", "")
+            if remaining.isdecimal() and len(remaining) < 12:
+                self.quota_remaining = int(remaining)
+            if response.status_code == 429:
+                self._pause(response)
+                raise MarketError("requests_limit_reached")
+            if method == "GET" and response.status_code >= 500:
                 if attempt + 1 < attempts:
                     LOGGER.warning("Повтор UEX resource=%s попытка=%s http=%s", resource, attempt + 2, response.status_code)
                     await asyncio.sleep(2 ** attempt)
@@ -113,7 +175,10 @@ class UexMarketplace:
                 code = f"uex_http_{response.status_code}"
                 try:
                     status = response.json().get("status")
-                    if status in {"invalid_quality", "invalid_image_data", "image_data_exceeds_limit",
+                    if status == "requests_limit_reached":
+                        self._pause(response)
+                        code = status
+                    elif status in {"invalid_quality", "invalid_image_data", "image_data_exceeds_limit",
                                   "listing_already_added", "user_not_verified", "user_not_allowed",
                                   "invalid_secret_key", "listing_not_found", "user_active_listings_limit_reached"}:
                         code = status
@@ -123,12 +188,19 @@ class UexMarketplace:
             try:
                 payload = response.json()
                 status = payload["status"]
+                if status == "requests_limit_reached":
+                    self._pause(response)
+                    raise MarketError(status)
+                if remaining == "0":
+                    self._pause(response)
+                elif not self.paused_seconds:
+                    self._quota_delay = 0
                 if status == "no_messages_found":
                     return []
                 if status != "ok":
                     safe_codes = {"invalid_secret_key", "missing_secret_key", "user_not_allowed",
                                   "user_not_found", "negotiation_closed", "negotiation_not_found",
-                                  "requests_limit_reached", "listing_not_found"}
+                                  "listing_not_found"}
                     code = status if status in safe_codes else "uex_api_error"
                     raise MarketError(code)
                 return payload["data"]
@@ -221,12 +293,16 @@ class UexMarketplace:
             raise MarketError("uex_invalid_negotiations")
         return data
 
-    async def listing_active(self, listing_id: str, *, refresh: bool = False) -> bool:
-        """Проверяет наличие объявления в активном каталоге, с общим кешем на 120 секунд."""
+    def listing_due(self, listing_id: str) -> bool:
+        """Проверяет, нужно ли обновить карточку listing_id после десяти минут."""
         cached = self._listing_cache.get(listing_id)
-        if not refresh and cached and time.monotonic() - cached[0] < 120:
-            return cached[1]
-        data = await self._request("GET", "marketplace_listings", None, params={"id": listing_id})
+        return not cached or time.monotonic() - cached[0] >= LISTING_CACHE_SECONDS
+
+    async def listing_active(self, listing_id: str, *, refresh: bool = False) -> bool:
+        """Проверяет карточку listing_id, при refresh пропускает кеш."""
+        if not refresh and not self.listing_due(listing_id):
+            return self._listing_cache[listing_id][1]
+        data = await self._request("GET", "marketplace_listings", None, background=not refresh, params={"id": listing_id})
         if data is False or data == []:
             active = False
         elif isinstance(data, dict) and str(data.get("id")) == listing_id:
@@ -262,10 +338,10 @@ class UexMarketplace:
         return self._listing_prices.get(listing_id)
 
     async def messages(self, account: dict[str, Any], secret: str,
-                       negotiation_id: str) -> list[dict[str, Any]]:
-        """Получает историю одной переписки по её числовому id."""
+                       negotiation_id: str, *, background: bool = False) -> list[dict[str, Any]]:
+        """Получает историю negotiation_id с пониженным приоритетом для фонового контроля."""
         data = await self._request("GET", "marketplace_negotiations_messages", secret,
-                                   params={"id_negotiation": negotiation_id})
+                                   background=background, params={"id_negotiation": negotiation_id})
         if not isinstance(data, list):
             raise MarketError("uex_invalid_messages")
         return data
