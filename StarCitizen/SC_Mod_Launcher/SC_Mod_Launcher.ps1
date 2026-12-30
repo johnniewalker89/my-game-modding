@@ -9,7 +9,7 @@
     [switch]$ApplyLive,
     [switch]$EnglishProfile,
     [string]$EnglishWorkDirectory,
-    [string]$LauncherVersion = '2.1.18'
+    [string]$LauncherVersion = '2.1.19'
 )
 
 $ErrorActionPreference = 'Stop'

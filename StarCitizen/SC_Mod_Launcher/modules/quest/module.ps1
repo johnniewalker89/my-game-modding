@@ -668,37 +668,22 @@ function Get-SCQuestCleanWikeloShipName {
 function Get-SCQuestWikeloOrderAmountLabel {
     param($Order, [int]$UnitsPerItem = 1)
 
-    $min = Get-SCQuestPropertyValue -Object $Order -Name 'minAmount'
-    $max = Get-SCQuestPropertyValue -Object $Order -Name 'maxAmount'
-    $minValue = 0
-    $maxValue = 0
-    $hasMin = $null -ne $min -and [int]::TryParse([string]$min, [ref]$minValue)
-    $hasMax = $null -ne $max -and [int]::TryParse([string]$max, [ref]$maxValue)
-    if ($hasMin -and $minValue -le 0) {
-        $hasMin = $false
-    }
-    if ($hasMax -and $maxValue -le 0) {
-        $hasMax = $false
-    }
-
-    $minValue *= $UnitsPerItem
-    $maxValue *= $UnitsPerItem
-    if ($hasMin -and $hasMax) {
-        if ($minValue -eq $maxValue) {
-            return [string]$minValue
+    # SCMDB uses separate fields for discrete items and cargo volume. Zero means no bound.
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    foreach ($unit in 'Amount', 'SCU') {
+        $bounds = foreach ($prefix in 'min', 'max') {
+            $raw = Get-SCQuestPropertyValue -Object $Order -Name ($prefix + $unit)
+            $value = [decimal]0
+            if (-not [decimal]::TryParse([string]$raw, [Globalization.NumberStyles]::AllowDecimalPoint, $culture, [ref]$value) -or $value -le 0) { continue }
+            if ($unit -eq 'Amount') { $value *= $UnitsPerItem }
+            $value.ToString('0.############################', $culture)
         }
-
-        return "$minValue-$maxValue"
+        if ($bounds) {
+            $label = ($bounds | Select-Object -Unique) -join '-'
+            if ($unit -eq 'SCU') { return "$label SCU" }
+            return $label
+        }
     }
-
-    if ($hasMin) {
-        return [string]$minValue
-    }
-
-    if ($hasMax) {
-        return [string]$maxValue
-    }
-
     return ''
 }
 
@@ -766,24 +751,55 @@ function Add-SCQuestWikeloShipOrder {
     }
 }
 
+function Get-SCQuestWikeloVehicleNames {
+    param($Contract, [hashtable]$Values)
+
+    foreach ($reward in $Contract.itemRewards) {
+        if ($reward.itemType -eq 'vehicle' -and $reward.name) {
+            $reward.name
+        }
+        elseif ($reward.type -eq 'weighted_choice') {
+            # Some guaranteed vehicles (e.g. Wolf War) are bundled with equipment.
+            foreach ($group in $reward.groups) {
+                if ($group.probability -ne 1) { continue }
+                foreach ($item in $group.items) {
+                    if ($item.itemType -eq 'vehicle' -and $item.name) { $item.name }
+                }
+            }
+        }
+        elseif (-not $reward.name -and $Contract.debugName -eq 'TheCollector_Vehicle_Ground_Ursa_Medical' -and
+                $reward.entityClass -eq '6b621d46-86d6-4f5a-835f-b98242c51876') {
+            # SCMDB 13486822 omits both name and itemType for this reward.
+            $Values['TheCollector_ShipMod_URSA_Medivac_VehicleName']
+        }
+    }
+}
+
 function New-SCQuestWikeloResourceShipMap {
+    param([hashtable]$Values = @{})
+
     $scmdb = Get-SCQuestScmdbData
     $data = $scmdb.Data
     $contracts = @(ConvertTo-SCQuestArray $data.contracts)
     $contracts += @(ConvertTo-SCQuestArray (Get-SCQuestPropertyValue -Object $data -Name 'legacyContracts'))
     $inputs = Get-SCQuestWikeloCraftInputs -CacheKey $scmdb.Version
 
-    # Keep War and Sneak separate when multiple rewards share the same short ship name.
+    # Count variants before excluding Favor-only trades so Wolf Sneak stays identifiable.
     $variants = @{}
     $trades = foreach ($contract in $contracts) {
-        if ($contract.debugName -notmatch 'TheCollector' -or -not $contract.haulingOrders) { continue }
-        foreach ($reward in $contract.itemRewards) {
-            if ($reward.itemType -ne 'vehicle' -or -not $reward.name) { continue }
-            $ship = Get-SCQuestCleanWikeloShipName -Name $reward.name
+        if (-not $contract.haulingOrders) { continue }
+        # Some ATLS debug names spell TheCollector with three Ls. Prefer the issuer.
+        if ($contract.contractorNameKey -or $contract.contractorName) {
+            if ($contract.contractorNameKey -ne '@TheCollector_From' -and $contract.contractorName -ne 'Wikelo') { continue }
+        }
+        elseif ($contract.debugName -notmatch '^TheCollector_') { continue }
+
+        foreach ($name in Get-SCQuestWikeloVehicleNames -Contract $contract -Values $Values) {
+            $ship = Get-SCQuestCleanWikeloShipName -Name $name
             if (-not $ship) { continue }
             if (-not $variants.ContainsKey($ship)) { $variants[$ship] = @{} }
-            $variants[$ship][$reward.name] = $true
-            [pscustomobject]@{ Ship = $ship; Reward = $reward.name; Orders = $contract.haulingOrders }
+            $variants[$ship][$name] = $true
+            [pscustomobject]@{ Ship = $ship; Reward = $name; Orders = $contract.haulingOrders }
         }
     }
 
@@ -894,8 +910,19 @@ function Format-SCQuestWikeloItemHintBlock {
 
     $sections = New-Object System.Collections.Generic.List[string]
     $ordered = @($Entries | Sort-Object Name)
+    $supplies = @($ordered | Where-Object { $_.Ships.Count -gt 0 })
     $direct = @(
-        foreach ($entry in $ordered) {
+        foreach ($entry in $supplies) {
+            # These variants share one description even if only one variant has orders.
+            # Keep the inventory label and use single line breaks inside the Wikelo block.
+            if ($entry.Name -match '^Irradiated Valakkar (?:Pearl|Fang) \(([^()]+)\)$') {
+                "<EM4>[$($Matches[1])]</EM4>"
+            }
+            # Carinite (Raw) has a name but no separate description in 13486822.
+            # Explicitly label the requested item without assigning orders to Raw.
+            elseif ($supplies.Count -gt 1 -or $entry.Name -eq 'Carinite') {
+                "<EM4>[$($entry.Name)]</EM4>"
+            }
             Format-SCQuestWikeloShipLines -Ships $entry.Ships
         }
     )
@@ -949,7 +976,7 @@ function Set-SCQuestWikeloItemHints {
         return [pscustomobject]$stats
     }
 
-    $wikelo = New-SCQuestWikeloResourceShipMap
+    $wikelo = New-SCQuestWikeloResourceShipMap -Values $Values
     $stats.scmdbVersion = [string]$wikelo.Version
     $stats.resourceCount = @($wikelo.Resources.Keys).Count
 
@@ -978,7 +1005,7 @@ function Set-SCQuestWikeloItemHints {
             continue
         }
 
-        $current = ([string]$Values[$key]).TrimEnd()
+        $current = [string]$Values[$key]
         $updated = Set-SCQuestWikeloItemHintBlock -Value $current -Block $block
         if ($updated -ne [string]$Values[$key]) {
             $Values[$key] = $updated

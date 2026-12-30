@@ -18,7 +18,7 @@ SC Patches подготовлен в [локальном модуле](SC_Patch_
 
 ### SC Mod Launcher
 
-**[Скачать SC Mod Launcher 2.1.18 для Windows (ZIP)](https://github.com/johnniewalker89/my-game-modding/releases/download/sc-mod-launcher-v2.1.18/SC_Mod_Launcher_2.1.18.zip)** · [Страница релиза](https://github.com/johnniewalker89/my-game-modding/releases/tag/sc-mod-launcher-v2.1.18) · [Подробная инструкция](SC_Mod_Launcher/README.md)
+**[Скачать SC Mod Launcher 2.1.19 для Windows (ZIP)](https://github.com/johnniewalker89/my-game-modding/releases/download/sc-mod-launcher-v2.1.19/SC_Mod_Launcher_2.1.19.zip)** · [Страница релиза](https://github.com/johnniewalker89/my-game-modding/releases/tag/sc-mod-launcher-v2.1.19) · [Подробная инструкция](SC_Mod_Launcher/README.md)
 
 Лаунчер добавляет подсказки прямо в игру на русском или английском языке.
 
@@ -36,10 +36,10 @@ SC Patches подготовлен в [локальном модуле](SC_Patch_
 <details>
 <summary>Сборка игры, источники данных и SHA-256 архива</summary>
 
-Star Citizen `5.0.0-LIVE.13486822` · стартовая копия RuSC `5.0.0-v148`. В архиве свежие данные SCMDB, UEX и Star Citizen Wiki для этой сборки.
+Star Citizen `5.0.0-LIVE.13486822` · стартовая копия RuSC `5.0.0-v148`. SCMDB и UEX обновлены перед сборкой. Для ТТХ взяты 474 карточки Star Citizen Wiki от 30 декабря для той же версии игры.
 
 ```text
-71DF47A45F2088D9EA6B01F72A04E8107B23B114277259C5D1F55F240009F298
+88C75DE1523D130BC5B12D5AFAF38A2FA0BD970F269BBA1AAD8A4D830B2BBB4F
 ```
 
 </details>

@@ -16,13 +16,14 @@ function Remove-SCWikeloItemHintBlock {
 function Set-SCWikeloItemHintBlock {
     param([AllowEmptyString()][string]$Value, [string]$Block)
 
-    $clean = (Remove-SCWikeloItemHintBlock -Value $Value).TrimEnd()
+    # Keep stock spaces and encoded line breaks so disabling the hint is lossless.
+    $clean = Remove-SCWikeloItemHintBlock -Value $Value
     if ([string]::IsNullOrWhiteSpace($Block)) { return $clean }
 
     # Use the same order whether mining and quests both wrote this key or only quests did.
     $next = [regex]::Match($clean, '(?:^|\\n\\n)(?:<EM[1-5]>)?(?:Крафт:|Базовые ТТХ|ТТХ \(Erkul\)|Crafting:|Base stats)')
     $insertAt = if ($next.Success) { $next.Index } else { $clean.Length }
-    $base = $clean.Substring(0, $insertAt) -replace '(?:\\n)+$', ''
+    $base = $clean.Substring(0, $insertAt)
     $hints = $clean.Substring($insertAt) -replace '^(?:\\n)+', ''
     $orders = $Block -replace '^(?:\\n)+', ''
     $sections = @($base, $orders, $hints) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }

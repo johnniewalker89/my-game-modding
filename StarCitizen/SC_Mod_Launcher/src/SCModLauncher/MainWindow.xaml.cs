@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private readonly List<RecipeFamilySection> _questCraftFamilySections = new();
     private readonly List<Button> _craftFamilyActionButtons = new();
     private readonly string _rootPath;
-    private const string CurrentLauncherVersion = "2.1.18";
+    private const string CurrentLauncherVersion = "2.1.19";
     private const string GitHubReleasesApiUrl = "https://api.github.com/repos/johnniewalker89/my-game-modding/releases?per_page=30";
     private const string RuScLatestReleaseApiUrl = "https://api.github.com/repos/n1ghter/StarCitizenRu/releases/latest";
     private const string RuScRawBaseUrl = "https://raw.githubusercontent.com/n1ghter/StarCitizenRu";
@@ -4089,7 +4089,7 @@ Write-Host "FAMILY_INDEX:$indexPath"
                 : status.HasGlobalMissing
                     ? "Источники и cache проверены. Русификатор не установлен."
                 : dataFallback
-                    ? "Часть данных от предыдущей версии игры. См. версии источников в журнале."
+                    ? "Часть данных взята из резервного кэша. Версии источников указаны в журнале."
                 : wikiFallback
                     ? "Источник Wiki недоступен для запрошенной версии. Используем доступный cache."
                     : "Cache свежий. Можно применять в LIVE.";
