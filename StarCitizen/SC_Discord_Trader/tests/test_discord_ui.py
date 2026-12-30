@@ -369,7 +369,8 @@ class EphemeralWindowTests(unittest.IsolatedAsyncioTestCase):
         public = PanelView(bot)
         self.views.append(public)
         self.assertEqual([[item["label"] for item in row["components"]] for row in public.to_components()],
-                         [["Подключить UEX", "Отключить UEX"], ["Мои сделки", "Найти товар", "Объявления"], ["Настройки"]])
+                         [["Подключить UEX", "Отключить UEX", "Настройки"],
+                          ["Мои сделки", "Найти товар", "Объявления"]])
         self.assertEqual(public.disconnect_button.style, discord.ButtonStyle.secondary)
         disconnect = next(item for item in panel.children if item.label == "Отключить UEX")
 

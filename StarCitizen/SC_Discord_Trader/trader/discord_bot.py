@@ -225,7 +225,7 @@ class PanelView(EphemeralView):
         """Открывает личный мастер объявлений после проверки подключения."""
         await self.bot.show_listings(interaction)
 
-    @discord.ui.button(label="Настройки", custom_id="scdt:settings", row=2)
+    @discord.ui.button(label="Настройки", custom_id="scdt:settings", row=0)
     async def settings_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         """Открывает настройки участника, который нажал кнопку."""
         await self.bot.show_conversation_preferences(interaction)
