@@ -1,40 +1,135 @@
 """Диагностика Discord и паузы Retry-After без дополнительных запросов и фоновых задач."""
 
+import asyncio
 import hashlib
 import logging
 import math
 import re
 import time
 from collections import Counter, deque
-from typing import Any
+from typing import Any, Awaitable, TypeVar
 
 import aiohttp
 import discord
+from discord.http import HTTPClient, Ratelimit
 
 LOGGER = logging.getLogger(__name__)
 ERROR_WINDOW_SECONDS = 300
+UNKNOWN_RETRY_SECONDS = 120
+T = TypeVar("T")
 ROUTE_NAMES = frozenset({"guilds", "members", "channels", "messages", "threads", "archived", "public", "private",
                          "users", "@me", "@original", "applications", "commands", "webhooks", "interactions",
                          "callback", "reactions", "pins", "permissions", "recipients", "thread-members"})
 
 
-def retry_seconds(headers: Any) -> float | None:
-    """Читает числовой Retry-After в секундах, исключая отрицательные и бесконечные значения."""
+def _seconds(raw: str) -> float | None:
     try:
-        value = float(headers.get("Retry-After", ""))
+        value = float(raw)
     except (ValueError, TypeError):
         return None
     return value if math.isfinite(value) and value >= 0 else None
 
 
+def retry_seconds(headers: Any) -> float | None:
+    """Использует Reset-After только при подтверждённом нулевом остатке."""
+    retry = _seconds(headers.get("Retry-After", ""))
+    if retry is None and headers.get("X-RateLimit-Remaining") == "0":
+        retry = _seconds(headers.get("X-RateLimit-Reset-After", ""))
+    return retry
+
+
+def delivery_retry(headers: Any) -> float:
+    """При неизвестной длительности ограничения откладывает доставку на две минуты."""
+    retry = retry_seconds(headers)
+    return retry if retry is not None else UNKNOWN_RETRY_SECONDS
+
+
+class DeliveryWindow(Ratelimit):
+    """Адаптер для discord.py 2.7.1. Длинное окно само по себе не означает исчерпания."""
+
+    def __init__(self, max_wait: float):
+        # У библиотеки проверка max_ratelimit_timeout идёт до проверки remaining.
+        # Порог HTTPClient для настоящих ответов 429 остаётся в силе.
+        super().__init__(None)
+        self.max_wait = max_wait
+
+    def _delay(self) -> float:
+        return max(0.0, self.expires - self._loop.time()) if self.expires is not None else 0.0
+
+    def is_inactive(self) -> bool:
+        return not self._delay() and super().is_inactive()
+
+    async def acquire(self) -> None:
+        # Пока первый ответ в пути, окно ещё неизвестно. Проверяем его заново
+        # после пробуждения, в том числе если очередь появилась до заголовков.
+        self._last_request = self._loop.time()
+        while self.remaining <= 0:
+            if self.is_expired():
+                self.reset()
+                if self.remaining > 0:
+                    break
+            delay = self._delay()
+            if delay > self.max_wait:
+                raise discord.RateLimited(delay)
+            waiter = self._loop.create_future()
+            self._pending_requests.append(waiter)
+            try:
+                async with asyncio.timeout(delay or self.max_wait):
+                    await waiter
+            except TimeoutError:
+                if self.expires is None and not self.outgoing:
+                    self.reset()
+            except asyncio.CancelledError:
+                if self.remaining > 0:
+                    self._wake_next()
+                raise
+            finally:
+                if waiter in self._pending_requests:
+                    self._pending_requests.remove(waiter)
+        await super().acquire()
+
+    async def _refresh(self) -> None:
+        # SDK вызывает _refresh даже при выходе из успешного последнего запроса.
+        # Не задерживаем его результат и не обнуляем ещё действующее окно.
+        if self._delay() > 0:
+            self._wake(len(self._pending_requests))
+            return
+        self.reset()
+        self._wake(self.remaining)
+
+
+def use_delivery_windows(client: HTTPClient) -> None:
+    """Заменяет фабрику только у этого клиента, сохраняя кеш и группировку маршрутов SDK."""
+    def get_window(key: str) -> Ratelimit:
+        if key not in client._buckets:
+            client._buckets[key] = DeliveryWindow(client.max_ratelimit_timeout)
+            client._try_clear_expired_ratelimits()
+        return client._buckets[key]
+
+    client.get_ratelimit = get_window
+
+
 class DiscordBackoff(RuntimeError):
     """Сообщает о временной паузе Discord; retry_after задаётся в секундах."""
 
-    def __init__(self, retry_after: float):
+    def __init__(self, retry_after: float, *, operation: str = "delivery"):
         """Даёт игроку срок повторной попытки без деталей запроса или секретов."""
         self.retry_after = retry_after
+        self.operation = operation
         delay = f"{math.ceil(retry_after / 60)} мин." if retry_after >= 60 else f"{max(1, math.ceil(retry_after))} с."
         super().__init__(f"Discord временно ограничил запросы. Попробуй через {delay}")
+
+
+async def delivery_step(operation: str, action: Awaitable[T]) -> T:
+    """Помечает место ожидания для журнала. Не повторяет запрос самостоятельно."""
+    try:
+        return await action
+    except (DiscordBackoff, discord.RateLimited) as exc:
+        raise DiscordBackoff(exc.retry_after, operation=operation) from None
+    except discord.HTTPException as exc:
+        if exc.status != 429:
+            raise
+        raise DiscordBackoff(delivery_retry(exc.response.headers), operation=operation) from None
 
 
 def safe_route(path: str) -> str:
@@ -88,6 +183,10 @@ class DiscordHttpHealth:
         self._request()
         response = params.response
         if response.status < 400:
+            if context.method == "POST" and context.route == "/channels/{id}/threads":
+                LOGGER.info("Создание ветки Discord status=%s remaining=%s reset_after=%s", response.status,
+                            _seconds(response.headers.get("X-RateLimit-Remaining", "")),
+                            _seconds(response.headers.get("X-RateLimit-Reset-After", "")))
             return
         retry_after = retry_seconds(response.headers)
         kind = "html" if "text/html" in response.headers.get("Content-Type", "") else "http"
@@ -110,7 +209,9 @@ class DiscordHttpHealth:
             now = time.monotonic()
             self._blocked = {key: until for key, until in self._blocked.items() if until > now}
             key = "global" if global_limit else context.request_key
-            self._blocked[key] = max(self._blocked.get(key, 0), now + (retry_after if retry_after is not None else 1))
+            # Для штатного JSON без заголовка SDK сам читает retry_after из тела.
+            fallback = 1 if details["via"] and details["response_type"] == "json" else UNKNOWN_RETRY_SECONDS
+            self._blocked[key] = max(self._blocked.get(key, 0), now + (retry_after if retry_after is not None else fallback))
         self._error(str(response.status), params.url.path, kind, retry_after, context, details)
 
     async def _connection_error(self, session: Any, context: Any, params: Any) -> None:

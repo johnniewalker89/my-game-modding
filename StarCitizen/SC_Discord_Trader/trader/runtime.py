@@ -180,6 +180,7 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
             stale_scan = bool(oldest and now - oldest > 300)
             translation = translator.diagnostics()
             degraded = (bool(scans["uex_errors"]) or scans["uex_quota"].get("paused_apps") or pending
+                        or scans["discord_pending"]
                         or translation["remaining_seconds"] > 0
                         or stale_scan or cleanup_error or backup_error
                         or (bot is not None and not connected) or recent_http_error
@@ -230,9 +231,13 @@ async def open_runtime(settings: Settings, *, http_transport: httpx.AsyncBaseTra
                 except OSError as exc:
                     LOGGER.warning("Файл состояния не обновлён error_type=%s", type(exc).__name__)
                     continue
-                signature = (current["state"], current["discord_connected"], tuple(current["uex_errors"]))
+                signature = (current["state"], current["discord_connected"], tuple(current["uex_errors"]),
+                             current["discord_pending"])
                 if signature != previous:
-                    LOGGER.info("Состояние сервиса state=%s discord=%s uex_checked=%s/%s errors=%s", current["state"], current["discord_connected"], current["uex_checked"], current["uex_accounts"], ",".join(current["uex_errors"]) or "none")
+                    LOGGER.info("Состояние сервиса state=%s discord=%s uex_checked=%s/%s errors=%s discord_pending=%s",
+                                current["state"], current["discord_connected"], current["uex_checked"],
+                                current["uex_accounts"], ",".join(current["uex_errors"]) or "none",
+                                current["discord_pending"])
                     previous = signature
 
         tasks.append(asyncio.create_task(report_status(), name="status"))

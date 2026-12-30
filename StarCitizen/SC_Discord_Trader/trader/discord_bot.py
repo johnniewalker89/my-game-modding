@@ -18,7 +18,8 @@ from discord import app_commands
 
 from trader.config import Settings
 from trader.diagnostics import status_text
-from trader.discord_health import DiscordBackoff, DiscordHttpHealth, retry_seconds
+from trader.discord_health import (DiscordBackoff, DiscordHttpHealth, delivery_retry, delivery_step,
+                                   retry_seconds, use_delivery_windows)
 from trader.discord_ui import EphemeralView, close_private_views, render
 from trader.listings import ListingService
 from trader.listing_ui import ListingsHome, report_error
@@ -687,6 +688,7 @@ class TraderBot(discord.Client):
         self.http_health = DiscordHttpHealth()
         super().__init__(intents=intents, max_messages=None, allowed_mentions=discord.AllowedMentions.none(),
                          http_trace=self.http_health.trace, max_ratelimit_timeout=30)
+        use_delivery_windows(self.http)
         self.settings, self.store = settings, store
         self.service: TraderService
         self.listings: ListingService
@@ -786,11 +788,10 @@ class TraderBot(discord.Client):
         try:
             return await guild.fetch_member(int(owner_id))
         except discord.RateLimited as exc:
-            raise DiscordBackoff(exc.retry_after) from None
+            raise DiscordBackoff(exc.retry_after, operation="check_member") from None
         except discord.HTTPException as exc:
             if exc.status == 429:
-                delay = retry_seconds(exc.response.headers)
-                raise DiscordBackoff(delay if delay is not None else 1) from None
+                raise DiscordBackoff(delivery_retry(exc.response.headers), operation="check_member") from None
             raise
 
     async def allowed(self, owner_id: str, *, refresh: bool = True) -> bool:
@@ -1230,7 +1231,7 @@ class TraderBot(discord.Client):
 
     async def thread(self, deal: dict[str, Any]) -> str:
         """Проверяет или создаёт private thread и приглашает только её владельца."""
-        parent = await self.fetch_channel(self.settings.channel_id)
+        parent = await delivery_step("fetch_parent", self.fetch_channel(self.settings.channel_id))
         if not isinstance(parent, discord.TextChannel) or parent.guild.id != self.settings.guild_id:
             raise PermissionError("Нужен текстовый канал настроенного сервера")
         owner = await self._member(parent.guild, deal["owner_id"])
@@ -1239,7 +1240,7 @@ class TraderBot(discord.Client):
         thread = None
         if deal.get("thread_id"):
             try:
-                thread = await self.fetch_channel(int(deal["thread_id"]))
+                thread = await delivery_step("fetch_thread", self.fetch_channel(int(deal["thread_id"])))
             except discord.NotFound:
                 for field in ("thread_id", "card_sent", "card_message_id", "archived"):
                     deal.pop(field, None)
@@ -1256,17 +1257,18 @@ class TraderBot(discord.Client):
                 await self._refresh_thread_name(thread, deal)
         else:
             async with self._thread_create_lock:
-                thread = await parent.create_thread(name=trade_thread_name(deal), type=discord.ChannelType.private_thread,
-                                                    invitable=False, auto_archive_duration=1440)
+                thread = await delivery_step("create_thread", parent.create_thread(
+                    name=trade_thread_name(deal), type=discord.ChannelType.private_thread,
+                    invitable=False, auto_archive_duration=1440))
             deal["thread_id"] = str(thread.id)
             self.store.put("deal", deal)
             active = True
         if active and not deal.get("archived"):
-            await thread.add_user(owner)
+            await delivery_step("add_owner", thread.add_user(owner))
         if active and not deal.get("card_sent"):
             view = DealView(self, deal)
             for piece in chunks(deal_card_text(deal)):
-                card = await thread.send(piece, view=view)
+                card = await delivery_step("send_card", thread.send(piece, view=view))
                 if not deal.get("card_message_id"):
                     deal["card_message_id"] = str(card.id)
             deal["card_sent"] = True
@@ -1334,8 +1336,8 @@ class TraderBot(discord.Client):
             if isinstance(exc, discord.HTTPException):
                 if exc.status != 429:
                     raise
-                raise DiscordBackoff(retry_seconds(exc.response.headers) or 60) from None
-            raise DiscordBackoff(exc.retry_after) from None
+                raise DiscordBackoff(delivery_retry(exc.response.headers), operation="send_message") from None
+            raise DiscordBackoff(exc.retry_after, operation="send_message") from None
         return str(sent[0].id)
 
     async def archive(self, deal: dict[str, Any], *, locked: bool = True) -> None:

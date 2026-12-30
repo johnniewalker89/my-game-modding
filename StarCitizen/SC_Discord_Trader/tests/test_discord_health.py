@@ -19,7 +19,7 @@ from aiohttp.test_utils import TestServer
 
 from trader.config import Settings
 from trader.discord_bot import TraderBot
-from trader.discord_health import DiscordBackoff, DiscordHttpErrorFilter
+from trader.discord_health import DiscordBackoff, DiscordHttpErrorFilter, delivery_step
 from trader.marketplace import DemoMarketplace
 from trader.runtime import open_runtime
 from trader.service import TraderService
@@ -286,6 +286,88 @@ class DiscordHealthTests(unittest.IsolatedAsyncioTestCase):
                         **before["discord_http"], "paused_until": time.time() + 3600}):
                         with patch("trader.runtime.time.time", return_value=time.time() + 301):
                             self.assertEqual(runtime.status_provider()["state"], "degraded")
+
+    async def test_two_private_threads_use_remaining_slots_then_wait_without_http(self):
+        """Две стороны получают ветки сразу. После последнего слота запрос ждёт до сброса."""
+        calls = []
+
+        async def reply(request):
+            if request.method == "GET":
+                return web.json_response({"id": "1"})
+            calls.append(request.path)
+            return web.Response(body=json.dumps({"id": str(len(calls))}).encode(),
+                                status=201, content_type="application/json", headers={
+                "X-RateLimit-Bucket": "threads-test", "X-RateLimit-Limit": "2",
+                "X-RateLimit-Remaining": "0" if len(calls) == 2 else "1",
+                "X-RateLimit-Reset-After": "300"})
+
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", reply)
+        async with TraderBot(Settings(), Mock()) as bot, TestServer(app) as server:
+            async def create(channel=100):
+                return await asyncio.wait_for(bot.http.start_thread_without_message(
+                    channel, name="fixture", auto_archive_duration=1440, type=12, invitable=False), 2)
+
+            with patch("discord.http.Route.BASE", str(server.make_url("/api/v10"))):
+                await bot.http.static_login("private-fixture-token")
+                self.assertEqual((await create())["id"], "1")
+                self.assertEqual((await create())["id"], "2")
+                with self.assertRaises(discord.RateLimited) as blocked:
+                    await create()
+                self.assertGreater(blocked.exception.retry_after, 290)
+                self.assertEqual(len(calls), 2)
+                await create(200)
+                self.assertEqual(len(calls), 3)
+                bucket = bot.http.get_ratelimit("threads-test:100")
+                bucket.expires = asyncio.get_running_loop().time() - 1
+                self.assertEqual((await create())["id"], "4")
+                self.assertEqual(bot.http_health.snapshot()["errors"], {})
+
+    async def test_waiting_thread_gets_real_exhaustion_without_blocking_success(self):
+        """Одновременный запрос уже в очереди узнаёт об исчерпании из первого ответа."""
+        async with TraderBot(Settings(), Mock()) as bot:
+            window = bot.http.get_ratelimit("fixture")
+            async with window:
+                waiting = asyncio.create_task(window.acquire())
+                await asyncio.sleep(0)
+                self.assertFalse(waiting.done())
+                window.update(SimpleNamespace(headers={"X-Ratelimit-Limit": "1",
+                    "X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset-After": "300"}))
+            with self.assertRaises(discord.RateLimited) as blocked:
+                await asyncio.wait_for(waiting, 1)
+            self.assertGreater(blocked.exception.retry_after, 290)
+            self.assertEqual(window.outgoing, 0)
+
+    async def test_short_exhaustion_waits_on_next_call_and_cancellation_does_not_consume_a_slot(self):
+        async with TraderBot(Settings(), Mock()) as bot:
+            window = bot.http.get_ratelimit("short")
+            async with window:
+                window.update(SimpleNamespace(headers={"X-Ratelimit-Limit": "1",
+                    "X-Ratelimit-Remaining": "0", "X-Ratelimit-Reset-After": "0.1"}))
+                deadline = window.expires
+            waiting = asyncio.create_task(window.acquire())
+            await asyncio.sleep(0)
+            waiting.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiting
+            self.assertEqual(len(window._pending_requests), 0)
+            async with asyncio.timeout(2), window:
+                self.assertGreaterEqual(asyncio.get_running_loop().time(), deadline)
+                self.assertEqual(window.outgoing, 1)
+
+    async def test_thread_retry_prefers_explicit_delay_and_uses_two_minutes_if_unknown(self):
+        for headers, seconds in (({}, 120), ({"Retry-After": "NaN"}, 120),
+                                 ({"Retry-After": "300"}, 300), ({"Retry-After": "4.5"}, 4.5),
+                                 ({"X-RateLimit-Reset-After": "300", "X-RateLimit-Remaining": "0"}, 300),
+                                 ({"X-RateLimit-Reset-After": "300", "X-RateLimit-Remaining": "1"}, 120)):
+            with self.subTest(headers=headers):
+                reply = SimpleNamespace(status=429, reason="Too Many Requests", headers=headers)
+                create = AsyncMock(side_effect=discord.HTTPException(reply, "fixture"))
+                with self.assertRaises(DiscordBackoff) as blocked:
+                    await delivery_step("create_thread", create())
+                self.assertEqual(blocked.exception.retry_after, seconds)
+                self.assertEqual(blocked.exception.operation, "create_thread")
+                create.assert_awaited_once()
 
     async def test_sdk_429_pauses_network_and_recovers_with_fresh_role_check(self):
         """Реальный SDK уважает часовой отказ без повтора сети и заново проверяет роль после паузы."""

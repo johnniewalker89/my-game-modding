@@ -106,6 +106,10 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sink.incoming.await_args.args[1]["owner_id"], "demo-2")
         deal = self.store.get("deal", self.key)
         self.assertGreater(deal["discord_retry_at"], time.time() + 230)
+        status = self.service.diagnostics()
+        self.assertEqual(status["uex_errors"], [])
+        self.assertEqual(status["discord_pending"], 1)
+        self.assertEqual(status["discord_retry_at"], deal["discord_retry_at"])
         self.assertTrue(deal["sync_pending"])
         self.sink.thread.side_effect = original_thread
         self.store.put("deal", dict(deal, discord_retry_at=time.time() - 1))
@@ -117,6 +121,8 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
                          ("demo-1", "还有货吗？", "", False))
         self.assertFalse(any(call[0] == "POST" for call in self.calls))
         self.assertNotIn("discord_retry_at", self.store.get("deal", self.key))
+        self.assertEqual(self.service.diagnostics()["discord_pending"], 0)
+        self.assertIsNone(self.service.diagnostics()["discord_retry_at"])
 
     async def test_cached_translation_survives_discord_pause_and_restart(self):
         """Сбой создания ветки сохраняет язык, таймер и готовый перевод. Сосед не ждёт."""
@@ -133,10 +139,13 @@ class PollingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sink.incoming.await_args.args[0]["external_id"], "2")
         service = TraderService(self.store, self.service.vault, self.market, self.service.translator, self.sink)
         self.assertEqual(await service.scan("demo-1", force=True), 0)
+        self.assertEqual(service.diagnostics()["discord_pending"], 1)
+        self.assertEqual(service.diagnostics()["uex_errors"], [])
         deal = self.store.get("deal", self.key)
         self.store.put("deal", dict(deal, discord_retry_at=0))
         self.assertEqual(await service.scan("demo-1"), 1)
         self.assertEqual(self.store.get("deal", self.key)["peer_language"], "zh")
+        self.assertEqual(service.diagnostics()["discord_pending"], 0)
         self.assertEqual(service.translator.translate_incoming.await_count, 2)
         self.assertEqual(await service.scan("demo-1", force=True), 0)
         self.assertEqual(self.sink.incoming.await_count, 2)

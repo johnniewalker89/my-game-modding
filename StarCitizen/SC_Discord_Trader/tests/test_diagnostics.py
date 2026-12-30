@@ -57,6 +57,13 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             read_status(path)
 
+    def test_discord_delivery_wait_is_separate_from_uex(self):
+        text = status_text({"state": "degraded", "discord_pending": 2, "discord_retry_at": 12345.7,
+                            "uex_errors": [], "discord_connected": True})
+        self.assertIn("Отложено в Discord: 2", text)
+        self.assertIn("<t:12346:R>", text)
+        self.assertIn("Ошибки UEX: нет", text)
+
     async def test_scan_diagnostics_keeps_each_accounts_last_error_and_ignores_busy_scan(self):
         """Ошибка одного аккаунта не скрывается успехом другого; занятый lock не выдаёт ложный успех."""
         store = Store(self.path / "state.sqlite3")

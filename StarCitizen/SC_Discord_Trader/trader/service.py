@@ -10,7 +10,7 @@ from typing import Any, Callable, Protocol
 
 import discord
 
-from trader.discord_health import DiscordBackoff, retry_seconds
+from trader.discord_health import DiscordBackoff, delivery_retry
 from trader.marketplace import LISTING_CACHE_SECONDS, DemoMarketplace, MarketError, UexMarketplace
 from trader.store import Store, Vault
 from trader.translation import TranslationError, Translator
@@ -329,12 +329,16 @@ class TraderService:
         state = self.scan_status.setdefault(owner_id, {})
         try:
             yield state
+        except (DiscordBackoff, discord.RateLimited) as exc:
+            state["access_retry_at"] = time.time() + max(1, exc.retry_after)
+            raise
         except Exception as exc:
             quota = isinstance(exc, MarketError) and str(exc) in {"requests_limit_reached", "uex_http_429"}
             state["error"] = "requests_limit_reached" if quota else type(exc).__name__
             raise
         else:
             state["success_at"] = time.time()
+            state.pop("access_retry_at", None)
             state["error"] = None
 
     def diagnostics(self) -> dict[str, Any]:
@@ -343,6 +347,8 @@ class TraderService:
         states = [self.scan_status.get(owner, {}) for owner in owners]
         successes = [state["success_at"] for state in states if state.get("success_at")]
         errors = {state["error"] for state in states if state.get("error")}
+        waits = [deadline for state in states for deadline in state.get("discord_waits", {}).values()]
+        waits.extend(state["access_retry_at"] for state in states if state.get("access_retry_at", 0) > time.time())
         for state in states:
             errors.update(state.get("deal_errors", {}).values())
         return {"uex_accounts": len(owners), "uex_checked": len(successes),
@@ -350,6 +356,7 @@ class TraderService:
                 "uex_oldest_success_at": min(successes) if successes else None,
                 "uex_slowest_list_ms": max((state.get("list_ms", 0) for state in states), default=0),
                 "uex_pending": sum(state.get("pending", 0) for state in states),
+                "discord_pending": len(waits), "discord_retry_at": min(waits, default=None),
                 "uex_errors": sorted(errors)}
 
     async def current_deals(self, owner_id: str) -> list[dict[str, Any]]:
@@ -366,11 +373,16 @@ class TraderService:
         """Сравнивает список UEX с сохранёнными сделками. При force читает все доступные истории."""
         owner = account["owner_id"]
         saved = {deal["id"]: deal for deal in self.store.all("deal", owner)}
+        # Восстанавливаем ожидания и после перезапуска, без отдельного чтения базы.
+        waits = {}
+        self.scan_status.setdefault(owner, {})["discord_waits"] = waits
         now = time.time()
         checks = []
         for row in rows:
             deal_id = stable_id(owner, account["username"], str(row["id"]))
             old = saved.get(deal_id, {})
+            if old.get("discord_retry_at") and old.get("sync_pending"):
+                waits[deal_id] = old["discord_retry_at"]
             if old.get("discord_retry_at", 0) > now:
                 continue
             advertiser = bool(row["is_listing_advertiser"])
@@ -529,14 +541,16 @@ class TraderService:
                     if isinstance(exc, discord.HTTPException):
                         if exc.status != 429:
                             raise
-                        delay = retry_seconds(exc.response.headers) or 60
+                        delay = delivery_retry(exc.response.headers)
                     else:
                         delay = exc.retry_after
                     deal["discord_retry_at"] = time.time() + max(1, delay)
                     self.store.put("deal", deal)
-                    errors[check.deal_id] = "discord_rate_limited"
-                    LOGGER.warning("Доставка отложена deal=%s discord_retry_after=%.1f", check.deal_id, delay)
+                    self.scan_status[owner].setdefault("discord_waits", {})[check.deal_id] = deal["discord_retry_at"]
+                    LOGGER.warning("Доставка отложена deal=%s operation=%s error_type=%s discord_retry_after=%.1f",
+                                   check.deal_id, getattr(exc, "operation", "delivery"), type(exc).__name__, delay)
                     return 0
+                self.scan_status[owner].get("discord_waits", {}).pop(check.deal_id, None)
                 self._recover_incoming.discard(check.deal_id)
                 if processed:
                     LOGGER.info("История UEX получена deal=%s history_ms=%s delivered=%s", check.deal_id, history_ms, processed)

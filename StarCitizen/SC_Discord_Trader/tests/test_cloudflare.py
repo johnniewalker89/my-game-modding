@@ -34,6 +34,13 @@ class WorkersAITests(unittest.IsolatedAsyncioTestCase):
         return Translator(client, "cloudflare", "http://unused", cloudflare_account_id="a" * 32,
                           cloudflare_api_token="private-test-token", store=store)
 
+    async def test_short_han_language_requires_provider_confirmation(self):
+        """Два иероглифа при уверенном zh дают язык ответа. Неопределённый ответ его не меняет."""
+        for raw, detected, expected in (("可以", "zh", "zh"), ("山 山", "und", None), ("山 山", "ja", None)):
+            with self.subTest(detected=detected):
+                translator = self.adapter(lambda req: completion("Можно", detected))
+                self.assertEqual((await translator.translate_incoming(raw)).language, expected)
+
     def test_requires_scoped_configuration(self):
         with patch.dict(os.environ, {"TRADER_TRANSLATOR": "cloudflare"}, clear=True):
             with self.assertRaises(ValueError):
